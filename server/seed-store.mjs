@@ -236,7 +236,7 @@ export async function importSeed ({
   })
 
   const zstd = zlib.createZstdDecompress()
-  const extracted = await extractTarStream(nodeStream.pipe(zstd), dir, new Set([ANSWERS_REL]))
+  const extracted = await extractTarStream(nodeStream.pipe(zstd), dir, new Set([ANSWERS_REL, BONUSES_REL]))
   const sha256 = hash.digest('hex')
 
   if (remoteMeta?.sha256 && remoteMeta.sha256 !== sha256) {
@@ -285,11 +285,14 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
   const isSeadexBest = row?.seadexBest === true
   const cardType = isWinner && !isSeadex ? 'best' : 'default'
   const key = validHash ? `${kind}:${validHash}` : `${kind}:${String(row?.nzbUrl || row?.externalUrl || row?.pageUrl || title).toLowerCase().slice(0, 96)}`
+  const synthesizedAtNzbUrl = (row?.nzb?.indexer === 'animetosho' && row?.nzb?.id)
+    ? `https://feed.animetosho.net/nzb/${encodeURIComponent(String(row.nzb.id))}`
+    : ''
   const rawLink = kind === 'external'
     ? String(row?.externalUrl || row?.pageUrl || row?.link || '')
     : kind === 'nzb'
-      ? String(row?.nzbUrl || row?.link || '')
-      : (row?.link || (validHash ? `magnet:?xt=urn:btih:${validHash}&dn=${encodeURIComponent(title)}` : ''))
+      ? String(row?.nzbUrl || row?.link || synthesizedAtNzbUrl || '')
+      : (row?.link || (validHash ? `magnet:?xt=urn:btih:${validHash}&dn=${encodeURIComponent(title)}${row?.webSeedUrl ? `&ws=${encodeURIComponent(row.webSeedUrl)}` : ''}` : ''))
   const link = kind === 'torrent' ? appendTrackers(rawLink, trackers) : rawLink
   const group = String(row?.group || /^\[([^\]]+)\]/.exec(title)?.[1] || '')
   const seeders = Number.isSafeInteger(row?.seeders) ? row.seeders : null
