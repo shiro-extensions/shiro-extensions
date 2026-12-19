@@ -6,7 +6,8 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { createLocalIndexServer } from '../server/local-index.mjs'
-import { importSeed, openSeedStore, buildAnswersIndex } from '../server/seed-store.mjs'
+import { importSeed, openSeedStore, buildAnswersIndex, buildWorkMenusIndex } from '../server/seed-store.mjs'
+import extension from '../sources/release-index.js'
 
 const HEX = (c) => c.repeat(40)
 
@@ -474,6 +475,8 @@ test('seed-store & local-index: loads bonuses.json, attaches bonuses to rank pay
     store.close()
 
     const app = createLocalIndexServer({
+      host: '127.0.0.1',
+      port: 0,
       dataDir: path.join(tmp, 'cache'),
       seedDir,
       seedUrl: '',
@@ -496,6 +499,230 @@ test('seed-store & local-index: loads bonuses.json, attaches bonuses to rank pay
     } finally {
       await app.stop()
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('seed-store & importSeed: extracts work-menus.jsonl, serves ALL >10 uncapped releases across all real buckets with pre-baked terms', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-workmenus-test-'))
+  try {
+    const seedDir = path.join(tmp, 'seed')
+    const hWin = HEX('1')
+    const ep1Line = JSON.stringify({
+      at: '2026-12-19T00:00:00.000Z',
+      anilistId: 16498,
+      episode: 1,
+      rows: [{
+        btih: hWin,
+        name: '[ZeroBuild] Attack on Titan S1 (BD 1080p HEVC Opus) [Dual Audio]',
+        displayName: 'Attack on Titan S1',
+        size: 100_000_000_000,
+        seeders: 78,
+        seadex: true,
+        seadexBest: true,
+        trusted: true,
+        terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }, { text: 'HEVC', kind: 'video', chip: '#94a3b8' }]
+      }],
+      answer: { v: 3, pick: { winner: { hash: hWin } } }
+    })
+    const ep2Line = JSON.stringify({
+      at: '2026-12-19T00:00:00.000Z',
+      anilistId: 16498,
+      episode: 2,
+      rows: [{
+        btih: hWin,
+        name: '[ZeroBuild] Attack on Titan S1 (BD 1080p HEVC Opus) [Dual Audio]',
+        displayName: 'Attack on Titan S1',
+        size: 100_000_000_000,
+        seeders: 78,
+        seadex: true,
+        seadexBest: true,
+        trusted: true,
+        terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }]
+      }]
+    })
+    const recRows = []
+    for (let i = 1; i <= 14; i++) {
+      const h = i.toString(16).padStart(40, '0')
+      recRows.push({
+        btih: i === 1 ? hWin : h,
+        kind: 'torrent',
+        name: `[Grp${i}] Attack on Titan S1 (01-25) [BD 1080p HEVC]`,
+        displayName: `Attack on Titan S1 (01-25) #${i}`,
+        group: `Grp${i}`,
+        size: 20_000_000_000 + i * 1_000_000_000,
+        seeders: 60 - i,
+        isBatch: i !== 14, // row #14 is single-ep Ep 1 only!
+        ...(i === 14 ? { episodeNumber: 1 } : {}),
+        ladderSection: i === 1 ? 'seadex' : (i <= 4 ? 'fansub' : 'rest'),
+        seadex: i === 1,
+        seadexBest: i === 1,
+        terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }, { text: 'Blu-ray', kind: 'source', chip: '#94a3b8' }]
+      })
+    }
+    const workMenuLine = JSON.stringify({
+      anilistId: 16498,
+      episodes: 25,
+      isAdult: false,
+      resolution: { relaxed: false, matched: 14, wanted: '1080' },
+      hiddenRevisions: 0,
+      sections: {
+        recommended: recRows,
+        foreign: [{ btih: HEX('b'), kind: 'torrent', name: '[FR] AoT VOSTFR', displayName: 'AoT VOSTFR', seeders: 8, isBatch: true, language: { foreign: true, label: 'French' }, terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }] }],
+        possible: [{ btih: HEX('c'), kind: 'torrent', name: '[ACGNX] AoT', displayName: 'AoT', host: 'acgnx', site: 'acgnx', seeders: null, isBatch: true, possibleReason: 'unconfirmed_acgnx', terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }] }],
+        unseeded: [{ btih: HEX('d'), kind: 'torrent', name: '[Dead] AoT', displayName: 'AoT Dead', seeders: 0, isBatch: true, terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }] }],
+        usenet: [{ btih: '', kind: 'nzb', name: 'AoT [AnimeTosho NZB]', displayName: 'AoT NZB', host: 'animetosho', nzbUrl: 'https://feed.animetosho.net/nzb/999', isBatch: true, terms: [{ text: '1080p', kind: 'resolution', chip: '#4ade80' }] }],
+        external: [{ btih: '', kind: 'external', name: 'AoT Trailer', displayName: 'AoT Trailer', host: 'youtube', externalUrl: 'https://youtube.com/watch?v=abc', isBatch: true, terms: [{ text: 'AVC', kind: 'video', chip: '#94a3b8' }] }]
+      }
+    })
+
+    const tarBuf = makeTarBuffer([
+      { name: 'live/serve/live/episode-answers.jsonl', data: `${ep1Line}\n${ep2Line}\n` },
+      { name: 'work-menus.jsonl', data: `${workMenuLine}\n` }
+    ])
+    const zstBuf = zlib.zstdCompressSync(tarBuf)
+    const sha256 = crypto.createHash('sha256').update(zstBuf).digest('hex')
+    const mockFetch = async (url) => {
+      if (String(url).endsWith('/seed.json')) return new Response(JSON.stringify({ sha256 }), { status: 200 })
+      if (String(url).endsWith('/seed.tar.zst')) return new Response(zstBuf, { status: 200 })
+      throw new Error('Unexpected fetch ' + url)
+    }
+
+    const imp = await importSeed({ seedUrl: 'https://example.test/seed.tar.zst', seedMetaUrl: 'https://example.test/seed.json', seedDir, fetchImpl: mockFetch, log: () => {} })
+    assert.equal(imp.workMenusIndexed, 1)
+
+    const store = openSeedStore(seedDir)
+    assert.equal(store.workMenusCount, 1)
+
+    const p1 = store.getRankPayload(16498, 1)
+    assert.equal(p1.sections.recommended.length, 14, 'NO Top-10 truncation on Ep 1 (all 14 recommended releases served)')
+    assert.equal(p1.sections.foreign.length, 1)
+    assert.equal(p1.sections.foreign[0].language.label, 'French')
+    assert.equal(p1.sections.possible.length, 1)
+    assert.equal(p1.sections.unseeded.length, 1)
+    assert.equal(p1.sections.usenet.length, 1)
+    assert.equal(p1.sections.external.length, 1)
+    assert.ok(p1.sections.recommended.every((r) => Array.isArray(r.terms) && r.terms.length > 0), 'ZERO empty terms arrays')
+    assert.equal(p1.sections.recommended[0].displayName, 'Attack on Titan S1 (01-25) #1')
+
+    const p2 = store.getRankPayload(16498, 2)
+    assert.equal(p2.sections.recommended.length, 13, 'Ep 2 includes all 13 batch releases and excludes Ep-1-only single-ep row #14')
+    assert.equal(p2.sections.foreign.length, 1)
+    assert.equal(p2.sections.unseeded.length, 1)
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Round-2 regressions: Ep 1 single-ep guard, baked crown/order parity, disjoint buckets, rawDisc externalPlayerOnly fast-path, and SFW adult/Sukebei guard', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-r2-reg-'))
+  try {
+    const seedDir = path.join(tmp, 'seed')
+    fs.mkdirSync(seedDir, { recursive: true })
+    const hCurated = HEX('a')
+    const hLadderBest = HEX('b')
+    const hEpOnly = HEX('c')
+    const hEp87Leak = HEX('d')
+    const hRawDisc = HEX('e')
+    const hRuEng = HEX('f')
+    const hPossible = HEX('1')
+    const hSukebei = HEX('2')
+
+    const ep1Line = JSON.stringify({
+      at: '2026-12-19T00:00:00.000Z',
+      anilistId: 16498,
+      episode: 1,
+      rows: [
+        { btih: hEpOnly, name: '[SubsPlease] Attack on Titan - 01 (1080p).mkv', size: 1.4e9, seeders: 40, terms: [{ text: '1080p', kind: 'resolution' }] },
+        { btih: hSukebei, name: '[Kingmenu] Adult Leak 01.mp4', host: 'sukebei', adult: true, size: 500e6, seeders: 10, terms: [{ text: '720p', kind: 'resolution' }] },
+        { btih: HEX('8'), name: '[UnknownSingle] Attack on Titan Unparseable Single', size: 800e6, seeders: 10, isBatch: false, terms: [{ text: '1080p', kind: 'resolution' }] }
+      ],
+      answer: { v: 3, pick: { winner: { hash: hCurated } } }
+    })
+
+    const workMenuLine = JSON.stringify({
+      anilistId: 16498,
+      episodes: 25,
+      isAdult: false,
+      resolution: { relaxed: false, matched: 5, wanted: '1080' },
+      hiddenRevisions: 0,
+      sections: {
+        recommended: [
+          { btih: hCurated, kind: 'torrent', name: '[ZeroBuild] Attack on Titan (BD 1080p)', displayName: 'Attack on Titan', group: 'ZeroBuild', size: 90e9, seeders: 70, isBatch: true, seadex: true, seadexBest: true, crown: 'curatedBest', ladderSection: 'seadex', terms: [{ text: '1080p', kind: 'resolution' }] },
+          { btih: hLadderBest, kind: 'torrent', name: '[MTBB] Attack on Titan (BD 1080p)', displayName: 'Attack on Titan', group: 'MTBB', size: 80e9, seeders: 65, isBatch: true, crown: 'best', ladderSection: 'fansub', terms: [{ text: '1080p', kind: 'resolution' }] },
+          { btih: hRawDisc, kind: 'torrent', name: '[BDMV][USA] Attack on Titan Complete', displayName: 'Attack on Titan Complete', group: 'USA', size: 178e9, seeders: 12, isBatch: true, rawDisc: true, ladderSection: 'disc', terms: [{ text: '1080p', kind: 'resolution' }, { text: 'BDMV', kind: 'source' }] },
+          { btih: hRuEng, kind: 'torrent', name: '[RuEng] Attack on Titan (01-25) [Dual Audio ENG]', displayName: 'Attack on Titan', host: 'rutracker', size: 40e9, seeders: 20, isBatch: true, ladderSection: 'rest', terms: [{ text: '1080p', kind: 'resolution' }] },
+          { btih: hEp87Leak, kind: 'torrent', name: '[Lycan] Attack on Titan - 87 - Dawn [1080p].mkv', displayName: 'Attack on Titan - 87', group: 'Lycan', size: 1.3e9, seeders: 15, isBatch: false, episodeNumber: 87, ladderSection: 'rest', terms: [{ text: '1080p', kind: 'resolution' }] },
+          { btih: HEX('9'), kind: 'torrent', name: '[Koi-Raws] Attack on Titan - 13 「タイトル」 (BS11 1920x1080).mp4', displayName: 'Attack on Titan - 13', group: 'Koi-Raws', size: 800e6, seeders: 10, isBatch: false, ladderSection: 'rest', terms: [{ text: '1080p', kind: 'resolution' }] }
+        ],
+        foreign: [],
+        possible: [
+          { btih: hPossible, kind: 'torrent', name: '[ACGNX] Attack on Titan (01-25) [1080p]', displayName: 'Attack on Titan', host: 'acgnx', size: 30e9, seeders: 0, isBatch: true, possibleReason: 'unconfirmed_acgnx', terms: [{ text: '1080p', kind: 'resolution' }] }
+        ],
+        unseeded: [],
+        usenet: [],
+        external: []
+      }
+    })
+
+    const answersPath = path.join(seedDir, 'live', 'serve', 'live', 'episode-answers.jsonl')
+    fs.mkdirSync(path.dirname(answersPath), { recursive: true })
+    fs.writeFileSync(answersPath, ep1Line + '\n', 'utf8')
+    fs.writeFileSync(path.join(seedDir, 'work-menus.jsonl'), workMenuLine + '\n', 'utf8')
+    await buildAnswersIndex(answersPath, path.join(seedDir, 'answers.idx.json'))
+    await buildWorkMenusIndex(path.join(seedDir, 'work-menus.jsonl'), path.join(seedDir, 'work-menus.idx.json'))
+
+    const store = openSeedStore(seedDir)
+    const payload = store.getRankPayload(16498, 1)
+
+    // 1. Ep 87, Koi-Raws Ep 13, and unparsed isBatch:false single-ep rows MUST ALL be excluded from Ep 1 on multi-ep work
+    assert.equal(payload.sections.recommended.some(r => r.hash === hEp87Leak), false, 'Ep 87 single-ep row MUST NOT leak into Ep 1')
+    assert.equal(payload.sections.recommended.some(r => r.hash === HEX('9')), false, 'Koi-Raws Ep 13 MUST NOT leak into Ep 1')
+    assert.equal(payload.sections.recommended.some(r => r.hash === HEX('8')), false, 'Unparsed isBatch:false row MUST NOT leak into Ep 1 on multi-ep work')
+
+    // 2. Baked ladder order & Best crown MUST match baked work-menu (zero split-brain!)
+    assert.equal(payload.sections.recommended[0].hash, hCurated)
+    assert.equal(payload.sections.recommended[0].crown, 'curatedBest')
+    assert.equal(payload.sections.recommended[1].hash, hLadderBest)
+    assert.equal(payload.sections.recommended[1].crown, 'best')
+    assert.equal(payload.sections.recommended[1].cardType, 'best')
+    assert.equal(payload.sections.recommended.filter(r => r.crown === 'best').length, 1)
+
+    // 3. Baked recommended rutracker Dual-Audio ENG row MUST stay in recommended (not hijacked to foreign)
+    assert.equal(payload.sections.recommended.some(r => r.hash === hRuEng), true)
+    assert.equal(payload.sections.foreign.some(r => r.hash === hRuEng), false)
+
+    // 4. Possible vs Unseeded MUST be strictly disjoint (no duplicate row across buckets)
+    assert.equal(payload.sections.possible.some(r => r.hash === hPossible), true)
+    assert.equal(payload.sections.unseeded.some(r => r.hash === hPossible), false)
+
+    // 5. Sukebei / adult row MUST be blocked on SFW work
+    const allHashes = Object.values(payload.sections).flat().map(r => r.hash)
+    assert.equal(allHashes.includes(hSukebei), false, 'adult/Sukebei row blocked on SFW work')
+
+    // 6. Fast path in formatSeededRankPayload MUST preserve externalPlayerOnly on rawDisc BDMV rows
+    const rawFromStore = payload.sections.recommended.find(r => r.hash === hRawDisc)
+    assert.equal(rawFromStore.externalPlayerOnly, true)
+    assert.equal(rawFromStore.externalPlayerReason, 'raw_disc')
+
+    // Also verify built bundle's formatSeedPayload fast-path when pre-baked terms are present without externalPlayerOnly pre-set
+    const fastFormatted = await extension.formatSeedPayload({
+      ...payload,
+      sections: {
+        ...payload.sections,
+        recommended: payload.sections.recommended.map(r => r.hash === hRawDisc
+          ? { ...r, externalPlayerOnly: undefined, externalPlayerReason: undefined }
+          : r
+        )
+      }
+    }, { media: { id: 16498, episodes: 25 }, episode: 1 })
+    const fastRaw = fastFormatted.sections.recommended.find(r => r.hash === hRawDisc)
+    assert.equal(fastRaw.externalPlayerOnly, true, 'fastFormatPrebaked preserves externalPlayerOnly on BDMV')
+    assert.equal(fastRaw.externalPlayerReason, 'raw_disc')
+
+    store.close()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

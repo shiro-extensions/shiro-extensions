@@ -739,23 +739,84 @@ export async function formatSeededRankPayload (payload, { media = null, episode 
     scoreSettings: { ...settings, resolution: '1080', dualAudioBonus: true, healthOverSize: true }
   }
 
+  const fastFormatPrebaked = (r) => {
+    const hash = String(r.hash || '').toLowerCase()
+    const validHash = HEX40.test(hash) ? hash : ''
+    const cardType = r.cardType || displayCardType(r)
+    const rawExtTitle = r.rawTitle || r.title || ''
+    const inferredExtReason = classifyExternalPlayerRelease({ title: rawExtTitle, parsed: r.parseObject, files: r.files }) ||
+      (isLegacyExternalVideoPath(rawExtTitle) ? 'legacy_container' : null)
+    const externalPlayerOnly = r.externalPlayerOnly === true || r.rawDisc === true || !!inferredExtReason
+    const externalPlayerReason = externalPlayerOnly
+      ? (r.externalPlayerReason || inferredExtReason || (r.rawDisc ? 'raw_disc' : 'external_player_only'))
+      : null
+    const cardRow = {
+      ...r,
+      externalPlayerOnly,
+      externalPlayerReason,
+      parseObject: { release_group: r.group || r.groupName || '', file_name: r.title || '' }
+    }
+    const facts = releaseCardFacts(cardRow, { media: ctx.media, episode: ctx.episode, type: cardType, preferredHit: false })
+    const reason = r.possibleReason
+      ? { badge: possiblyInaccurateBadge(r.possibleReason), why: possiblyInaccurateWhy(r.possibleReason, null, r), cls: possiblyInaccurateTone(r.possibleReason) }
+      : null
+    const labels = Array.isArray(r.labels) && r.labels.length
+      ? r.labels
+      : releaseCardLabels(cardRow, facts, { type: cardType, reason, preferredHit: false })
+    return {
+      ...r,
+      key: r.key || viewRowKey(r),
+      copyKey: r.copyKey || releaseCopyKey(r) || null,
+      link: r.kind === 'external'
+        ? String(r.externalUrl || r.pageUrl || r.link || '')
+        : r.kind === 'nzb'
+          ? String(r.nzbUrl || r.link || '')
+          : withTrackers(r.link, validHash, String(r.title || ''), ctx.trackers),
+      hostLabel: r.hostLabel || releaseHostLabel(r) || null,
+      groupName: r.groupName || facts.groupName || r.group || null,
+      labels,
+      packSize: r.packSize ?? facts.packSize ?? null,
+      externalPlayerOnly,
+      externalPlayerReason,
+      showSeeders: !!facts.showSeeders
+    }
+  }
+
   const enrichSection = async (rows) => {
     if (!Array.isArray(rows) || !rows.length) return []
-    const prepared = rows.map((r) => ({
-      ...r,
-      rawTitle: r.rawTitle || r.title || '',
-      date: r.uploaded ? new Date(r.uploaded) : null,
-      undated: !r.uploaded,
-      infoHash: r.hash || ''
-    }))
-    const parsed = await parseSourceResults(prepared)
-    for (const r of parsed) {
-      if (r.group && r.parseObject && !r.parseObject.release_group) {
-        r.parseObject.release_group = r.group
+    const needsParse = []
+    const out = new Array(rows.length)
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]
+      if (Array.isArray(r?.terms) && r.terms.length > 0 && r?.displayName) {
+        out[i] = fastFormatPrebaked(r)
+      } else {
+        needsParse.push({
+          idx: i,
+          row: {
+            ...r,
+            rawTitle: r.rawTitle || r.title || '',
+            date: r.uploaded ? new Date(r.uploaded) : null,
+            undated: !r.uploaded,
+            infoHash: r.hash || ''
+          }
+        })
       }
-      if (r.crown) ctx.crowns.set(r, r.crown)
     }
-    return Promise.all(parsed.map((r) => formatRankRow(r, ctx)))
+    if (needsParse.length) {
+      const parsed = await parseSourceResults(needsParse.map((x) => x.row))
+      for (const r of parsed) {
+        if (r.group && r.parseObject && !r.parseObject.release_group) {
+          r.parseObject.release_group = r.group
+        }
+        if (r.crown) ctx.crowns.set(r, r.crown)
+      }
+      const formatted = await Promise.all(parsed.map((r) => formatRankRow(r, ctx)))
+      for (let j = 0; j < needsParse.length; j++) {
+        out[needsParse[j].idx] = formatted[j] || fastFormatPrebaked(needsParse[j].row)
+      }
+    }
+    return out.filter(Boolean)
   }
 
   const recommended = await enrichSection(payload.sections.recommended)

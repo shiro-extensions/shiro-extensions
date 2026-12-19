@@ -15,12 +15,13 @@ export const DEFAULT_SEED_META_URL = 'https://pixeldrain.com/api/filesystem/qkW7
 const HEX40 = /^[0-9a-f]{40}$/i
 const ANSWERS_REL = 'live/serve/live/episode-answers.jsonl'
 const BONUSES_REL = 'bonuses.json'
+const WORK_MENUS_REL = 'work-menus.jsonl'
 
 /**
  * Minimal pure-JS streaming POSIX/USTAR/GNU/PAX tar extractor.
  * Extracts only paths matching `wanted` (Set of normalized relative paths) into `outDir`.
  */
-export async function extractTarStream (stream, outDir, wanted = new Set([ANSWERS_REL, BONUSES_REL])) {
+export async function extractTarStream (stream, outDir, wanted = new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL])) {
   let buf = Buffer.alloc(0)
   let currentFile = null
   let remaining = 0
@@ -189,6 +190,49 @@ export async function buildAnswersIndex (answersPath, indexPath) {
 }
 
 /**
+ * Scan `work-menus.jsonl` in one streaming pass and write an O(1) byte-offset index:
+ * `{ "<anilistId>": [offset, byteLength] }`.
+ */
+export async function buildWorkMenusIndex (workMenusPath, indexPath) {
+  const map = Object.create(null)
+  let offset = 0
+  let leftover = Buffer.alloc(0)
+  let lines = 0
+
+  const indexLine = (lineBuf, lineOffset) => {
+    if (!lineBuf.length) return
+    lines++
+    const head = lineBuf.subarray(0, Math.min(128, lineBuf.length)).toString('utf8')
+    const idM = /"anilistId":(\d+)/.exec(head)
+    if (!idM) return
+    map[idM[1]] = [lineOffset, lineBuf.length]
+  }
+
+  for await (const chunk of fs.createReadStream(workMenusPath, { highWaterMark: 1024 * 1024 })) {
+    const combined = leftover.length ? Buffer.concat([leftover, chunk]) : chunk
+    let start = 0
+    while (true) {
+      const nl = combined.indexOf(10, start)
+      if (nl < 0) break
+      let end = nl
+      if (end > start && combined[end - 1] === 13) end--
+      indexLine(combined.subarray(start, end), offset + start)
+      start = nl + 1
+    }
+    offset += start
+    leftover = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
+  }
+  if (leftover.length) indexLine(leftover, offset)
+
+  const keys = Object.keys(map)
+  const tmp = `${indexPath}.tmp.${process.pid}`
+  fs.mkdirSync(path.dirname(indexPath), { recursive: true })
+  fs.writeFileSync(tmp, JSON.stringify(map))
+  fs.renameSync(tmp, indexPath)
+  return { lines, worksIndexed: keys.length }
+}
+
+/**
  * Download, verify, extract, and index the sanitized seed snapshot into `seedDir`.
  */
 export async function importSeed ({
@@ -236,7 +280,7 @@ export async function importSeed ({
   })
 
   const zstd = zlib.createZstdDecompress()
-  const extracted = await extractTarStream(nodeStream.pipe(zstd), dir, new Set([ANSWERS_REL, BONUSES_REL]))
+  const extracted = await extractTarStream(nodeStream.pipe(zstd), dir, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
   const sha256 = hash.digest('hex')
 
   if (remoteMeta?.sha256 && remoteMeta.sha256 !== sha256) {
@@ -248,6 +292,13 @@ export async function importSeed ({
 
   log(`extracted ${(bytes / (1024 * 1024)).toFixed(1)} MB (${sha256.slice(0, 12)}), indexing episodes ...`)
   const idx = await buildAnswersIndex(answersFile, indexFile)
+  const workMenusFile = path.join(dir, WORK_MENUS_REL)
+  const workMenusIndexFile = path.join(dir, 'work-menus.idx.json')
+  let workMenusIndexed = 0
+  if (extracted.includes(WORK_MENUS_REL) && fs.existsSync(workMenusFile)) {
+    const wmIdx = await buildWorkMenusIndex(workMenusFile, workMenusIndexFile)
+    workMenusIndexed = wmIdx.worksIndexed
+  }
   const meta = {
     seedUrl,
     sha256,
@@ -255,6 +306,7 @@ export async function importSeed ({
     generatedAt: remoteMeta?.generatedAt || null,
     importedAt: new Date().toISOString(),
     elapsedSec: Math.round((Date.now() - t0) / 1000),
+    ...(workMenusIndexed ? { workMenusIndexed } : {}),
     ...idx
   }
   fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
@@ -283,22 +335,27 @@ const FOREIGN_SEED_HOSTS = new Set(['dmhy', 'mikan', 'rutracker', 'acgnx'])
 
 function isForeignSeedRow (row) {
   if (!row || row.seadex || row.seadexBest) return false
-  if (row.language && typeof row.language === 'object' && row.language.foreign) return true
+  // Respect baked bucket & language classification from real Shiru ranker!
+  if (row.bucket === 'recommended') return false
+  if (row.bucket === 'foreign') return true
+  if (row.language && typeof row.language === 'object' && typeof row.language.foreign === 'boolean') {
+    return row.language.foreign
+  }
   const cat = String(row.category || '')
   if (cat === '1_3' || cat === '1_4') return true
   const h = String(row.site || row.host || '').toLowerCase()
   return FOREIGN_SEED_HOSTS.has(h)
 }
 
-function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
+function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrder = false } = {}) {
   const hash = String(row?.btih || row?.hash || '').toLowerCase()
   const validHash = HEX40.test(hash) ? hash : ''
   const title = String(row?.name || row?.title || '')
   const kind = row?.kind === 'external'
     ? 'external'
     : (row?.kind === 'nzb' || (!validHash && row?.nzbUrl) ? 'nzb' : 'torrent')
-  const isWinner = (winnerHash && validHash && validHash === winnerHash && kind === 'torrent') ||
-    (!winnerHash && idx === 0 && kind === 'torrent')
+  const isWinner = !trustBakedOrder && ((winnerHash && validHash && validHash === winnerHash && kind === 'torrent') ||
+    (!winnerHash && idx === 0 && kind === 'torrent'))
   const isSeadex = row?.seadex === true
   const isSeadexBest = row?.seadexBest === true
   const resolvedType = row?.type === 'best' && !isSeadex
@@ -321,7 +378,7 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
   const size = Number(row?.size) > 0 ? Number(row.size) : null
   const uploaded = typeof row?.uploaded === 'string' && row.uploaded ? row.uploaded : null
   const pageUrl = row?.pageUrl || (Number.isSafeInteger(row?.nyaa) && row.nyaa > 0 ? `https://nyaa.si/view/${row.nyaa}` : '')
-  const host = String(row?.host || (row?.nyaa ? 'nyaa' : 'seed'))
+  const host = String(row?.host || row?.site || (row?.nyaa ? 'nyaa' : 'seed'))
   const labels = Array.isArray(row?.labels) ? [...row.labels] : []
   if (host === 'archive_org' && !labels.includes('Archive.org')) labels.push('Archive.org')
   if (host === 'youtube' && !labels.includes('YouTube')) labels.push('YouTube')
@@ -329,6 +386,9 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
   const ladderRole = row?.ladderRole || null
   const sectionLabel = row?.sectionLabel ?? (ladderSection ? (SEED_LADDER_SECTION_LABELS[ladderSection] || null) : null)
   const foreign = isForeignSeedRow(row)
+  const rawDisc = row?.rawDisc === true
+  const externalPlayerOnly = row?.externalPlayerOnly === true || rawDisc
+  const externalPlayerReason = externalPlayerOnly ? (row?.externalPlayerReason || (rawDisc ? 'raw_disc' : 'external_player_only')) : null
 
   return {
     key,
@@ -336,7 +396,7 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
     hash: validHash,
     kind,
     title,
-    displayName: title,
+    displayName: (typeof row?.displayName === 'string' && row.displayName) ? row.displayName : title,
     link,
     nzbUrl: String(row?.nzbUrl || ''),
     ...(row?.webSeedUrl ? { webSeedUrl: String(row.webSeedUrl) } : {}),
@@ -355,6 +415,7 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
     type: resolvedType,
     cardType,
     crown: row?.crown || (isSeadexBest ? 'curatedBest' : (resolvedType === 'best' && !isSeadex ? 'best' : null)),
+    bucket: row?.bucket || null,
     ladderSection,
     ladderRole,
     sectionLabel,
@@ -370,7 +431,9 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
     trusted: row?.trusted === true || row?.nyaaTrusted === true,
     trustedBy: isSeadex ? 'seadex' : (row?.trusted === true ? 'tracker' : null),
     remake: row?.remake === true,
-    rawDisc: row?.rawDisc === true,
+    rawDisc,
+    externalPlayerOnly,
+    externalPlayerReason,
     dub: row?.dub === true,
     possibleReason: row?.possibleReason || null,
     language: row?.language && typeof row.language === 'object' ? row.language : { foreign, label: null },
@@ -385,11 +448,15 @@ export function openSeedStore (seedDir) {
   const dir = path.resolve(seedDir)
   const indexFile = path.join(dir, 'answers.idx.json')
   const answersFile = path.join(dir, ...ANSWERS_REL.split('/'))
+  const workMenusIndexFile = path.join(dir, 'work-menus.idx.json')
+  const workMenusFile = path.join(dir, WORK_MENUS_REL)
   const metaFile = path.join(dir, 'seed-meta.json')
   const bonusesFile = path.join(dir, BONUSES_REL)
 
   let index = null
   let fd = null
+  let workMenusIndex = null
+  let workMenusFd = null
   let meta = null
   let bonusesMap = null
 
@@ -400,6 +467,16 @@ export function openSeedStore (seedDir) {
       const parsed = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
       index = new Map(Object.entries(parsed))
       fd = fs.openSync(answersFile, 'r')
+      if (fs.existsSync(workMenusIndexFile) && fs.existsSync(workMenusFile)) {
+        try {
+          const wmParsed = JSON.parse(fs.readFileSync(workMenusIndexFile, 'utf8'))
+          workMenusIndex = new Map(Object.entries(wmParsed))
+          workMenusFd = fs.openSync(workMenusFile, 'r')
+        } catch {
+          workMenusIndex = null
+          if (workMenusFd != null) { try { fs.closeSync(workMenusFd) } catch {} workMenusFd = null }
+        }
+      }
       if (fs.existsSync(metaFile)) meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
       if (fs.existsSync(bonusesFile)) {
         try {
@@ -421,7 +498,12 @@ export function openSeedStore (seedDir) {
       try { fs.closeSync(fd) } catch {}
       fd = null
     }
+    if (workMenusFd != null) {
+      try { fs.closeSync(workMenusFd) } catch {}
+      workMenusFd = null
+    }
     index = null
+    workMenusIndex = null
     bonusesMap = null
   }
 
@@ -446,106 +528,333 @@ export function openSeedStore (seedDir) {
     }
   }
 
+  function readWorkMenu (anilistId) {
+    if (!workMenusIndex || workMenusFd == null) return null
+    const loc = workMenusIndex.get(String(anilistId))
+    if (!loc) return null
+    const [offset, length] = loc
+    if (!(length > 0)) return null
+    const buf = Buffer.allocUnsafe(length)
+    const n = fs.readSync(workMenusFd, buf, 0, length, offset)
+    if (n !== length) return null
+    try {
+      return JSON.parse(buf.toString('utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  function hydrateRowFromMenu (target, m) {
+    if (!target || !m) return
+    if (target.seeders == null && Number.isSafeInteger(m.seeders)) target.seeders = m.seeders
+    if (!target.uploaded && m.uploaded) target.uploaded = m.uploaded
+    if (target.downloads == null && Number.isSafeInteger(m.downloads)) target.downloads = m.downloads
+    if (!target.nyaa && m.nyaa) target.nyaa = m.nyaa
+    if (!target.pageUrl && m.pageUrl) target.pageUrl = m.pageUrl
+    if (m.seadex) target.seadex = true
+    if (m.seadexBest) target.seadexBest = true
+    if (m.trusted) target.trusted = true
+    if (m.ladderSection && !target.ladderSection) target.ladderSection = m.ladderSection
+    if (m.ladderRole && !target.ladderRole) target.ladderRole = m.ladderRole
+    if (m.sectionLabel && !target.sectionLabel) target.sectionLabel = m.sectionLabel
+    if (m.groupCategory && !target.groupCategory) target.groupCategory = m.groupCategory
+    if (m.fansub) target.fansub = true
+    if (m.seedTier && !target.seedTier) target.seedTier = m.seedTier
+    if (m.episodesCovered > 1 && !(target.episodesCovered > 1)) target.episodesCovered = m.episodesCovered
+    if (m.packSize && !target.packSize) target.packSize = m.packSize
+    if (typeof m.totalScore === 'number' && target.totalScore == null) target.totalScore = m.totalScore
+    if (m.scoreBreakdown && !target.scoreBreakdown) target.scoreBreakdown = m.scoreBreakdown
+    if (m.displayName && !target.displayName) target.displayName = m.displayName
+    if (Array.isArray(m.terms) && m.terms.length && (!Array.isArray(target.terms) || !target.terms.length)) target.terms = m.terms
+    if (m.language && (!target.language || !target.language.label)) target.language = m.language
+    if (m.possibleReason && !target.possibleReason) target.possibleReason = m.possibleReason
+    if (m.adult) target.adult = true
+    if (m.dub) target.dub = true
+    if (m.rawDisc) target.rawDisc = true
+    if (m.crown && !target.crown) target.crown = m.crown
+    if (m.type && !target.type) target.type = m.type
+    if (m.cardType && !target.cardType) target.cardType = m.cardType
+  }
+
   function getRankPayload (anilistId, episode, { trackers = [] } = {}) {
     const rec = readRawRecord(anilistId, episode)
-    if (!rec) return null
-    const baseRows = Array.isArray(rec.rows) ? rec.rows : []
-    const pickRanked = Array.isArray(rec.answer?.pick?.ranked) ? rec.answer.pick.ranked : []
-    if (!baseRows.length && !pickRanked.length) return null
+    const menu = readWorkMenu(anilistId)
+    const ep = Number(episode) || 1
+    // When episode-answers.jsonl has no entry for `ep`, allow work-menus.jsonl to answer if ep === 1 or ep <= work.episodes
+    const menuEligible = menu && (ep === 1 || (Number(menu.episodes) > 0 && ep <= Number(menu.episodes)))
+    if (!rec && !menuEligible) return null
 
-    // Merge verified delivered rows (`rec.rows`: size, nyaa id, uploaded, seadexBest) with
-    // the full ranked pool (`rec.answer.pick.ranked`: seeders, trusted, seadex, group, ladderSection).
-    const byHash = new Map()
-    const merged = []
+    const baseRows = Array.isArray(rec?.rows) ? rec.rows : []
+    const pickRanked = Array.isArray(rec?.answer?.pick?.ranked) ? rec.answer.pick.ranked : []
+    const isSfwWork = menu ? menu.isAdult === false : false
+    const isBlockedAdultRow = (r) => isSfwWork && (r?.adult === true || String(r?.host || r?.site || '').toLowerCase() === 'sukebei')
+
+const EXPLICIT_BATCH_WORD_RE = /\b(?:batch|complete|collection|full\s*series|box\s*set|bd-?box|dvd-?box|s0?\d\s*[-~–—]\s*s?0?\d|season\s*\d\s*[-~–—]\s*\d)\b/i
+function hasValidEpisodeRangeSeed (s) {
+  if (EXPLICIT_BATCH_WORD_RE.test(s)) return true
+  const cleaned = String(s || '')
+    .replace(/\b[hx]\.?26[45]\b/gi, ' ')
+    .replace(/\b(?:2160|1440|1080|720|576|540|480|360)[pi]\b/gi, ' ')
+    .replace(/\b\d{3,4}[x×]\d{3,4}\b/gi, ' ')
+  const re = /(?:s\d{1,2}e)?(0*\d{1,4})\s*[-~–—]\s*e?(0*\d{1,4})(?!\d)/gi
+  let m
+  while ((m = re.exec(cleaned)) !== null) {
+    const lo = Number(m[1])
+    const hi = Number(m[2])
+    if (lo >= 1900 && hi >= 1900) continue
+    if ([264, 265].includes(lo) || [360, 480, 540, 576, 720, 1080, 2160].includes(hi)) continue
+    if (hi > lo && hi - lo >= 1) {
+      const before = cleaned.slice(Math.max(0, m.index - 14), m.index)
+      if (/\b(?:season|part|cour|s\d{1,2})\s+$/i.test(before)) continue
+      const matched = m[0]
+      const loHasLeadingZero = /^0\d/.test(m[1])
+      if (!loHasLeadingZero && /^[1-9]\s+-\s+0?\d{1,2}$/.test(matched) && /[a-z0-9]\s+$/i.test(before) && !/\b(?:ep|eps|episodes?|vol)\s+$/i.test(before)) {
+        continue
+      }
+      return true
+    }
+  }
+  return false
+}
+function extractSingleEpFromTitle (name) {
+  const s = String(name || '').trim()
+  if (!s || hasValidEpisodeRangeSeed(s)) return null
+  const patterns = [
+    /(?:^|[^a-z0-9])s0?[1-9]\d?e0*(\d{1,4})(?!\s*[-~–—]\s*e?\d)(?=$|[^a-z0-9])/i,
+    /(?:^|[^a-z0-9])s\d{1,2}\s*[-–—]\s*episode\s*0*(\d{1,4})(?!\s*[-~–—]\s*\d)/i,
+    /\bep(?:isode)?\.?\s*0*(\d{1,4})(?!\s*[-~–—]\s*\d)/i,
+    /第\s*0*(\d{1,4})\s*[话話集](?!\s*[-~–—])/,
+    /(?:^|\s)[-–—]\s*0*(\d{1,4})(?:v\d)?(?!\s*[-~–—]\s*\d)(?!\s*(?:st|nd|rd|th)\b)(?!\s*(?:fps|bit|k?bps|mb|gb|hz|ch)\b)(?:\s*(?:END|FINAL|FIN|QC|RAW|HDTV|WEB(?:RIP|-?DL)?|BD(?:RIP)?|DVD(?:RIP)?|VF|VOSTFR))?(?=\s*(?:[-–—]\s+\S|\||「|『|【|《|〈|\[|\(|\{|\.|_|$|\b(?:raw|audio|vostfr|vf|ita|sub(?:s)?|dub|eng|spa|ger|fre|pt-?br|hdtv|web(?:rip|-?dl)?|bd(?:rip)?|dvd(?:rip)?|hevc|avc|av1|x26[45]|h\.?26[45]|10-?bit|hi10|multi|dual|\d{3,4}p)\b))/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg|s))\s0*(\d{1,3})v\d(?=\s*(?:\||「|『|【|\[|\(|\{|\.|_|$|\b(?:1080|720|480|576|x26|h\.?26|hevc|web|bd|dvd|hdtv)))/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg|galaxy|eva|unit|type|model|class|mark|mk|ver|version))\s0(\d{1,3})(?:v\d)?(?=\s*(?:raw\b|\||「|『|【|\[|\(|\{|\.|_|$))/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg))_0*(\d{1,4})(?:v\d)?_(?=\[|\(|raw\b|\d{3,4}p|x26|h\.?26|hevc|bd|dvd|web)/i,
+    /[_\s]0*(\d{1,4})(?:v\d)?(?=[_\s]*(?:\[[0-9a-f]{8}\]|\.(?:mkv|mp4|avi|m4v|ts|wmv|flv)$))/i
+  ]
+  for (const re of patterns) {
+    const m = s.match(re)
+    if (m) {
+      const n = Number(m[1])
+      if (/0079/.test(m[0])) continue
+      if (Number.isFinite(n) && n >= 1 && n <= 2000 && ![360, 480, 540, 576, 720, 1080, 2160].includes(n) && !(n >= 1950 && n <= 2035)) return n
+    }
+  }
+  return null
+}
+
+function isNzbOnlySeedRow (r) {
+  if (!r) return false
+  if (r.kind === 'nzb') return true
+  const h = String(r.btih || r.hash || '').toLowerCase()
+  if (!HEX40.test(h) && r.nzbUrl) return true
+  const title = String(r.name || r.title || '')
+  if (r.nzbUrl && /\[AnimeTosho NZB\]/i.test(title)) return true
+  if (r.nzbUrl && String(r.host || r.site || '').toLowerCase() === 'animetosho' && r.seeders == null) return true
+  return false
+}
+    const isMultiEpWork = menu ? Number(menu.episodes || 1) > 1 : false
+    const isWrongSingleEpForEp1 = (r, { fromMenu = false } = {}) => {
+      if (ep !== 1 || !r || r.isBatch === true) return false
+      const explicitEp = Number.isFinite(Number(r.episodeNumber)) ? Number(r.episodeNumber) : null
+      const parsedEp = explicitEp ?? extractSingleEpFromTitle(r.name || r.title || '')
+      if (parsedEp != null && parsedEp > 1) return true
+      if (!fromMenu && r.isBatch === false && isMultiEpWork) {
+        return parsedEp !== 1
+      }
+      return false
+    }
+
+    const menuSections = menu?.sections && typeof menu.sections === 'object' ? menu.sections : null
+    const filterMenuRows = (arr, bucketName) => {
+      if (!Array.isArray(arr) || !arr.length) return []
+      return arr
+        .filter((r) => {
+          if (!r || isBlockedAdultRow(r)) return false
+          if (ep === 1) {
+            if (isWrongSingleEpForEp1(r, { fromMenu: true })) return false
+            return true
+          }
+          return r.isBatch !== false
+        })
+        .map((r) => ({ ...r, bucket: r.bucket || bucketName }))
+    }
+
+    const menuBucketRows = menuSections
+      ? {
+          recommended: filterMenuRows(menuSections.recommended, 'recommended'),
+          foreign: filterMenuRows(menuSections.foreign, 'foreign'),
+          possible: filterMenuRows(menuSections.possible, 'possible'),
+          unseeded: filterMenuRows(menuSections.unseeded, 'unseeded'),
+          usenet: filterMenuRows(menuSections.usenet, 'usenet'),
+          external: filterMenuRows(menuSections.external, 'external')
+        }
+      : null
+
+    const menuTotalCount = menuBucketRows
+      ? Object.values(menuBucketRows).reduce((s, a) => s + a.length, 0)
+      : 0
+
+    if (!baseRows.length && !pickRanked.length && !menuTotalCount) return null
+
+    const rowDedupeKey = (r) => {
+      const h = String(r?.btih || r?.hash || '').toLowerCase()
+      const kind = r?.kind === 'external' ? 'external' : (isNzbOnlySeedRow(r) ? 'nzb' : 'torrent')
+      if (HEX40.test(h)) return `${kind}:${h}`
+      return `${kind}:${String(r?.nzbUrl || r?.externalUrl || r?.pageUrl || r?.name || r?.title || '').toLowerCase().slice(0, 120)}`
+    }
+
+    // Build unified index:
+    //   When `work-menus.jsonl` is present, seed the buckets directly from the baked real Shiru modal ladder FIRST
+    //   so exact ladder order, exact bucket placement, and exact R259 Best crown are preserved 100% faithfully!
+    //   Then merge episode-specific rows (`rec.rows` & `rec.answer.pick.ranked`) — hydrating any extra fields
+    //   onto matching rows and placing episode-only rows into their proper disjoint bucket.
+    const byKey = new Map()
+    const bucketLists = {
+      recommended: [],
+      foreign: [],
+      possible: [],
+      unseeded: [],
+      usenet: [],
+      external: []
+    }
+
+    const classifyExtraRow = (r) => {
+      if (isNzbOnlySeedRow(r)) return 'usenet'
+      if (r.bucket && bucketLists[r.bucket]) return r.bucket
+      const kind = r?.kind === 'external' ? 'external' : 'torrent'
+      if (kind === 'external') return 'external'
+      if (r.possibleReason || (r.seeders == null && String(r.host || r.site || '').toLowerCase() === 'acgnx')) return 'possible'
+      if (r.seeders === 0) return 'unseeded'
+      if (isForeignSeedRow(r)) return 'foreign'
+      return 'recommended'
+    }
+
+    if (menuBucketRows) {
+      for (const bName of ['recommended', 'foreign', 'possible', 'unseeded', 'usenet', 'external']) {
+        for (const m of menuBucketRows[bName]) {
+          const k = rowDedupeKey(m)
+          if (byKey.has(k)) continue
+          const copy = { ...m, bucket: bName }
+          byKey.set(k, copy)
+          bucketLists[bName].push(copy)
+        }
+      }
+    }
+
+    const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
+      if (!raw || isBlockedAdultRow(raw)) return
+      if (isWrongSingleEpForEp1(raw)) return
+      const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
+      const k = rowDedupeKey(normalizedRaw)
+      const existing = byKey.get(k)
+      if (existing) {
+        // Hydrate delivery/metadata fields without clobbering baked ladder bucket/order/crown/seeders!
+        if (!existing.file && normalizedRaw.file) existing.file = normalizedRaw.file
+        if (!existing.webSeedUrl && normalizedRaw.webSeedUrl) existing.webSeedUrl = normalizedRaw.webSeedUrl
+        if (!existing.nzbUrl && normalizedRaw.nzbUrl) existing.nzbUrl = normalizedRaw.nzbUrl
+        if (!existing.pageUrl && normalizedRaw.pageUrl) existing.pageUrl = normalizedRaw.pageUrl
+        if (!existing.size && Number(normalizedRaw.size) > 0) existing.size = Number(normalizedRaw.size)
+        if (existing.seeders == null && Number.isSafeInteger(normalizedRaw.seeders)) existing.seeders = normalizedRaw.seeders
+        if (normalizedRaw.trusted === true) existing.trusted = true
+        if (normalizedRaw.seadex === true && existing.crown !== 'best') existing.seadex = true
+        if (normalizedRaw.seadexBest === true && existing.crown !== 'best') existing.seadexBest = true
+        if (normalizedRaw.group && !existing.group) existing.group = normalizedRaw.group
+        if (!existing.displayName && normalizedRaw.displayName) existing.displayName = normalizedRaw.displayName
+        if ((!Array.isArray(existing.terms) || !existing.terms.length) && Array.isArray(normalizedRaw.terms) && normalizedRaw.terms.length) {
+          existing.terms = normalizedRaw.terms
+        }
+        return
+      }
+      const bName = classifyExtraRow(normalizedRaw)
+      const copy = { ...normalizedRaw, bucket: bName }
+      byKey.set(k, copy)
+      if (preferFront && bName === 'recommended') bucketLists[bName].unshift(copy)
+      else bucketLists[bName].push(copy)
+    }
+
+    // For Ep > 1, episode-specific single-ep rows in `baseRows` lead ahead of generic series batches;
+    // for Ep 1 (when menuBucketRows exists), baked Shiru ladder order is authoritative!
     for (const r of baseRows) {
-      if (!r) continue
-      const h = String(r.btih || r.hash || '').toLowerCase()
-      const copy = { ...r }
-      if (HEX40.test(h)) byHash.set(h, copy)
-      merged.push(copy)
+      mergeEpisodeRow(r, { preferFront: !menuBucketRows || ep > 1 })
     }
     for (const r of pickRanked) {
       if (!r) continue
       const h = String(r.hash || r.btih || '').toLowerCase()
-      const existing = HEX40.test(h) ? byHash.get(h) : null
-      if (existing) {
-        if (existing.seeders == null && Number.isSafeInteger(r.seeders)) existing.seeders = r.seeders
-        if (r.trusted === true) existing.trusted = true
-        if (r.seadex === true) existing.seadex = true
-        if (r.group && !existing.group) existing.group = r.group
-        if (r.ladderSection && !existing.ladderSection) existing.ladderSection = r.ladderSection
-        if (!existing.name && r.title) existing.name = r.title
-      } else {
-        const entry = {
-          btih: HEX40.test(h) ? h : '',
-          name: String(r.title || r.name || ''),
-          group: String(r.group || ''),
-          seeders: Number.isSafeInteger(r.seeders) ? r.seeders : null,
-          trusted: r.trusted === true,
-          seadex: r.seadex === true,
-          seadexBest: r.seadexBest === true,
-          kind: r.kind === 'nzb' ? 'nzb' : 'torrent',
-          ladderSection: r.ladderSection || null,
-          size: Number(r.size) > 0 ? Number(r.size) : null
-        }
-        if (HEX40.test(h)) byHash.set(h, entry)
-        merged.push(entry)
-      }
+      const kind = r.kind === 'nzb' ? 'nzb' : 'torrent'
+      mergeEpisodeRow({
+        btih: HEX40.test(h) ? h : '',
+        name: String(r.title || r.name || ''),
+        displayName: r.displayName || undefined,
+        terms: Array.isArray(r.terms) ? r.terms : undefined,
+        group: String(r.group || ''),
+        seeders: Number.isSafeInteger(r.seeders) ? r.seeders : null,
+        trusted: r.trusted === true,
+        seadex: r.seadex === true,
+        seadexBest: r.seadexBest === true,
+        kind,
+        ladderSection: r.ladderSection || null,
+        size: Number(r.size) > 0 ? Number(r.size) : null
+      })
     }
 
-    const winnerHash = String(rec.answer?.pick?.winner?.hash || '').toLowerCase()
-    const mapped = merged.map((r, i) => seedRowToRankRow(r, i, winnerHash, trackers))
-    const torrents = mapped.filter((r) => r.kind === 'torrent')
-    const usenet = mapped.filter((r) => r.kind === 'nzb')
-    const external = mapped.filter((r) => r.kind === 'external')
-    // Partition into Shiru's real modal buckets while preserving the exact Shiru ladder order inside `recommended`
-    // (Winner / Curated Best > Best > SeaDex > Fansubs > Blu-ray Disc > Rippers [simulcast/languages/small/only here] > Rest).
-    const unseeded = torrents.filter((r) => r.seeders === 0)
-    const possible = torrents.filter((r) => r.possibleReason || (r.seeders == null && r.host === 'acgnx'))
-    const possibleSet = new Set(possible)
-    const aliveTorrents = torrents.filter((r) => r.seeders !== 0 && !possibleSet.has(r))
-    const hasEngAlive = aliveTorrents.some((r) => !r.language?.foreign)
-    const foreign = hasEngAlive ? aliveTorrents.filter((r) => r.language?.foreign) : []
-    const foreignSet = new Set(foreign)
-    const recommendedPool = aliveTorrents.filter((r) => !foreignSet.has(r))
-    // Keep winner / Curated Best / Best at the head while preserving exact ladder section order for all remaining slots!
-    const head = []
-    const rest = recommendedPool.slice()
-    const pullFirst = (pred) => {
-      const idx = rest.findIndex(pred)
-      if (idx >= 0) head.push(...rest.splice(idx, 1))
+    const winnerHash = String(rec?.answer?.pick?.winner?.hash || '').toLowerCase()
+    const trustBakedOrder = Boolean(menuBucketRows && ep === 1)
+    const mapBucket = (arr) => arr.map((r, i) => seedRowToRankRow(r, i, winnerHash, trackers, { trustBakedOrder }))
+
+    const recommendedRaw = mapBucket(bucketLists.recommended)
+    const foreign = mapBucket(bucketLists.foreign)
+    const possible = mapBucket(bucketLists.possible)
+    const unseeded = mapBucket(bucketLists.unseeded)
+    const usenet = mapBucket(bucketLists.usenet)
+    const external = mapBucket(bucketLists.external)
+
+    // When NO work-menu is present (legacy seed), keep winnerHash -> Curated Best -> Best at head.
+    // When work-menu IS present, `recommendedRaw` is ALREADY in exact Shiru `leadRecommended(arrangeLadder(...))` order!
+    let recommended = recommendedRaw
+    if (!trustBakedOrder && recommendedRaw.length > 1) {
+      const head = []
+      const rest = recommendedRaw.slice()
+      const pullFirst = (pred) => {
+        const idx = rest.findIndex(pred)
+        if (idx >= 0) head.push(...rest.splice(idx, 1))
+      }
+      if (winnerHash) pullFirst((r) => r.hash === winnerHash)
+      pullFirst((r) => r.seadex && r.seadexBest)
+      pullFirst((r) => r.type === 'best' && !r.seadex)
+      recommended = [...head, ...rest]
     }
-    if (winnerHash) pullFirst((r) => r.hash === winnerHash)
-    pullFirst((r) => r.seadex && r.seadexBest)
-    pullFirst((r) => r.type === 'best' && !r.seadex)
-    const recommended = [...head, ...rest]
-    // Ensure exactly one non-SeaDex row wears the Best Release crown (R259)
-    let crowned = false
-    for (const r of recommended) {
+
+    // Enforce R259: exactly one non-SeaDex row in `recommended` wears the Best Release crown.
+    // Preserve the baked Shiru ladder's own Best crown whenever present (zero split-brain!);
+    // fall back to crowning the first non-SeaDex row only when none is already crowned.
+    const existingBestIdx = recommended.findIndex((r) => !r.seadex && (r.crown === 'best' || r.type === 'best'))
+    const targetBestIdx = existingBestIdx >= 0 ? existingBestIdx : recommended.findIndex((r) => !r.seadex)
+    for (let i = 0; i < recommended.length; i++) {
+      const r = recommended[i]
       if (r.seadex) {
         if (r.type === 'best') r.type = 'alt'
         r.cardType = 'default'
         r.crown = r.seadexBest ? 'curatedBest' : null
         continue
       }
-      if (!crowned) {
+      if (i === targetBestIdx) {
         r.type = 'best'
         r.cardType = 'best'
         r.crown = 'best'
-        crowned = true
       } else {
         r.type = 'alt'
         r.cardType = 'default'
         if (r.crown === 'best') r.crown = null
       }
     }
-    const autoplayRow = recommended[0] || torrents[0] || null
+
+    const raw = [...recommended, ...usenet, ...external, ...foreign, ...possible, ...unseeded]
+    const autoplayRow = recommended[0] || foreign[0] || null
 
     return {
       source: 'seed',
       anilistId,
-      episode,
-      seededAt: rec.at || meta?.generatedAt || null,
+      episode: ep,
+      seededAt: rec?.at || meta?.generatedAt || null,
       sections: {
         recommended,
         unconfirmed: [],
@@ -555,11 +864,11 @@ export function openSeedStore (seedDir) {
         foreign,
         possible,
         unseeded,
-        raw: mapped
+        raw
       },
       autoplay: autoplayRow?.key || null,
-      hiddenRevisions: 0,
-      resolution: { relaxed: false, matched: recommended.length, wanted: '1080' },
+      hiddenRevisions: Number(menu?.hiddenRevisions) || 0,
+      resolution: menu?.resolution || { relaxed: false, matched: recommended.length, wanted: '1080' },
       bonuses: getBonuses(anilistId)
     }
   }
@@ -569,11 +878,13 @@ export function openSeedStore (seedDir) {
   return {
     get ready () { return !!(index && fd != null) },
     get count () { return index ? index.size : 0 },
+    get workMenusCount () { return workMenusIndex ? workMenusIndex.size : 0 },
     get meta () { return meta },
     get bonusesCount () { return bonusesMap ? Object.keys(bonusesMap).length : 0 },
     reload: load,
     close,
     readRawRecord,
+    readWorkMenu,
     getBonuses,
     getRankPayload
   }
