@@ -272,6 +272,24 @@ function appendTrackers (link, trackers = []) {
   return out
 }
 
+const SEED_LADDER_SECTION_LABELS = Object.freeze({
+  recent: 'Recent',
+  seadex: 'SeaDex',
+  fansub: 'Fansub',
+  disc: 'Blu-ray',
+  ripper: ''
+})
+const FOREIGN_SEED_HOSTS = new Set(['dmhy', 'mikan', 'rutracker', 'acgnx'])
+
+function isForeignSeedRow (row) {
+  if (!row || row.seadex || row.seadexBest) return false
+  if (row.language && typeof row.language === 'object' && row.language.foreign) return true
+  const cat = String(row.category || '')
+  if (cat === '1_3' || cat === '1_4') return true
+  const h = String(row.site || row.host || '').toLowerCase()
+  return FOREIGN_SEED_HOSTS.has(h)
+}
+
 function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
   const hash = String(row?.btih || row?.hash || '').toLowerCase()
   const validHash = HEX40.test(hash) ? hash : ''
@@ -283,7 +301,10 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
     (!winnerHash && idx === 0 && kind === 'torrent')
   const isSeadex = row?.seadex === true
   const isSeadexBest = row?.seadexBest === true
-  const cardType = isWinner && !isSeadex ? 'best' : 'default'
+  const resolvedType = row?.type === 'best' && !isSeadex
+    ? 'best'
+    : (isWinner && !isSeadex ? 'best' : 'alt')
+  const cardType = resolvedType === 'best' && !isSeadex ? 'best' : 'default'
   const key = validHash ? `${kind}:${validHash}` : `${kind}:${String(row?.nzbUrl || row?.externalUrl || row?.pageUrl || title).toLowerCase().slice(0, 96)}`
   const synthesizedAtNzbUrl = (row?.nzb?.indexer === 'animetosho' && row?.nzb?.id)
     ? `https://feed.animetosho.net/nzb/${encodeURIComponent(String(row.nzb.id))}`
@@ -304,6 +325,10 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
   const labels = Array.isArray(row?.labels) ? [...row.labels] : []
   if (host === 'archive_org' && !labels.includes('Archive.org')) labels.push('Archive.org')
   if (host === 'youtube' && !labels.includes('YouTube')) labels.push('YouTube')
+  const ladderSection = row?.ladderSection || null
+  const ladderRole = row?.ladderRole || null
+  const sectionLabel = row?.sectionLabel ?? (ladderSection ? (SEED_LADDER_SECTION_LABELS[ladderSection] || null) : null)
+  const foreign = isForeignSeedRow(row)
 
   return {
     key,
@@ -319,32 +344,37 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = []) {
     pageUrl,
     host,
     size,
-    episodesCovered: 1,
+    episodesCovered: Number.isFinite(Number(row?.episodesCovered)) && Number(row.episodesCovered) > 0 ? Number(row.episodesCovered) : 1,
     seeders,
     downloads,
     uploaded,
     group,
     groupName: group,
-    type: isWinner && !isSeadex ? 'best' : 'alt',
+    groupCategory: row?.groupCategory || null,
+    fansub: row?.fansub === true,
+    type: resolvedType,
     cardType,
-    crown: isSeadexBest ? 'curatedBest' : (isWinner && !isSeadex ? 'best' : null),
-    ladderSection: null,
-    sectionLabel: null,
+    crown: row?.crown || (isSeadexBest ? 'curatedBest' : (resolvedType === 'best' && !isSeadex ? 'best' : null)),
+    ladderSection,
+    ladderRole,
+    sectionLabel,
     labels,
-    terms: [],
-    packSize: null,
-    seedTier: null,
-    showSeeders: seeders != null,
-    scoreBreakdown: null,
-    seadex: row?.seadex === true,
-    seadexBest: row?.seadexBest === true,
+    terms: Array.isArray(row?.terms) ? row.terms : [],
+    packSize: row?.packSize || null,
+    seedTier: row?.seedTier || null,
+    showSeeders: kind !== 'nzb' && seeders != null,
+    totalScore: typeof row?.totalScore === 'number' ? row.totalScore : null,
+    scoreBreakdown: row?.scoreBreakdown || null,
+    seadex: isSeadex,
+    seadexBest: isSeadexBest,
     trusted: row?.trusted === true || row?.nyaaTrusted === true,
-    trustedBy: null,
+    trustedBy: isSeadex ? 'seadex' : (row?.trusted === true ? 'tracker' : null),
     remake: row?.remake === true,
-    rawDisc: false,
+    rawDisc: row?.rawDisc === true,
+    dub: row?.dub === true,
     possibleReason: row?.possibleReason || null,
-    language: null,
-    adult: false
+    language: row?.language && typeof row.language === 'object' ? row.language : { foreign, label: null },
+    adult: row?.adult === true
   }
 }
 
@@ -468,18 +498,45 @@ export function openSeedStore (seedDir) {
     const torrents = mapped.filter((r) => r.kind === 'torrent')
     const usenet = mapped.filter((r) => r.kind === 'nzb')
     const external = mapped.filter((r) => r.kind === 'external')
-    // Ensure winner / Curated Best leads recommended, and crown top non-curated alive torrent as Best (R259)
-    const leadScore = (r) => (r.hash === winnerHash ? 3 : r.seadexBest ? 2 : r.cardType === 'best' ? 1 : 0)
-    torrents.sort((a, b) => leadScore(b) - leadScore(a))
+    // Partition into Shiru's real modal buckets while preserving the exact Shiru ladder order inside `recommended`
+    // (Winner / Curated Best > Best > SeaDex > Fansubs > Blu-ray Disc > Rippers [simulcast/languages/small/only here] > Rest).
     const unseeded = torrents.filter((r) => r.seeders === 0)
-    const possible = torrents.filter((r) => r.seeders == null && r.host === 'acgnx')
-    const recommended = torrents.filter((r) => r.seeders !== 0 && !(r.seeders == null && r.host === 'acgnx'))
-    if (!recommended.some((r) => r.type === 'best')) {
-      const topNonCurated = recommended.find((r) => !r.seadex)
-      if (topNonCurated) {
-        topNonCurated.type = 'best'
-        topNonCurated.cardType = 'best'
-        topNonCurated.crown = 'best'
+    const possible = torrents.filter((r) => r.possibleReason || (r.seeders == null && r.host === 'acgnx'))
+    const possibleSet = new Set(possible)
+    const aliveTorrents = torrents.filter((r) => r.seeders !== 0 && !possibleSet.has(r))
+    const hasEngAlive = aliveTorrents.some((r) => !r.language?.foreign)
+    const foreign = hasEngAlive ? aliveTorrents.filter((r) => r.language?.foreign) : []
+    const foreignSet = new Set(foreign)
+    const recommendedPool = aliveTorrents.filter((r) => !foreignSet.has(r))
+    // Keep winner / Curated Best / Best at the head while preserving exact ladder section order for all remaining slots!
+    const head = []
+    const rest = recommendedPool.slice()
+    const pullFirst = (pred) => {
+      const idx = rest.findIndex(pred)
+      if (idx >= 0) head.push(...rest.splice(idx, 1))
+    }
+    if (winnerHash) pullFirst((r) => r.hash === winnerHash)
+    pullFirst((r) => r.seadex && r.seadexBest)
+    pullFirst((r) => r.type === 'best' && !r.seadex)
+    const recommended = [...head, ...rest]
+    // Ensure exactly one non-SeaDex row wears the Best Release crown (R259)
+    let crowned = false
+    for (const r of recommended) {
+      if (r.seadex) {
+        if (r.type === 'best') r.type = 'alt'
+        r.cardType = 'default'
+        r.crown = r.seadexBest ? 'curatedBest' : null
+        continue
+      }
+      if (!crowned) {
+        r.type = 'best'
+        r.cardType = 'best'
+        r.crown = 'best'
+        crowned = true
+      } else {
+        r.type = 'alt'
+        r.cardType = 'default'
+        if (r.crown === 'best') r.crown = null
       }
     }
     const autoplayRow = recommended[0] || torrents[0] || null
@@ -495,7 +552,7 @@ export function openSeedStore (seedDir) {
         usenet,
         external,
         private: [],
-        foreign: [],
+        foreign,
         possible,
         unseeded,
         raw: mapped
