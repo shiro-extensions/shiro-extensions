@@ -669,6 +669,8 @@ function isNzbOnlySeedRow (r) {
       return arr
         .filter((r) => {
           if (!r || isBlockedAdultRow(r)) return false
+          // A batch of a part of the season ("01 ~ 12") says which episodes it holds
+          if (Array.isArray(r.episodeRange) && (ep < r.episodeRange[0] || ep > r.episodeRange[1])) return false
           if (ep === 1) {
             if (isWrongSingleEpForEp1(r, { fromMenu: true })) return false
             return true
@@ -718,11 +720,12 @@ function isNzbOnlySeedRow (r) {
     }
 
     const classifyExtraRow = (r) => {
+      if (r.possibleReason) return 'possible' // whatever its kind: the name does not confirm the work
       if (isNzbOnlySeedRow(r)) return 'usenet'
       if (r.bucket && bucketLists[r.bucket]) return r.bucket
       const kind = r?.kind === 'external' ? 'external' : 'torrent'
       if (kind === 'external') return 'external'
-      if (r.possibleReason || (r.seeders == null && String(r.host || r.site || '').toLowerCase() === 'acgnx')) return 'possible'
+      if (r.seeders == null && String(r.host || r.site || '').toLowerCase() === 'acgnx') return 'possible'
       if (r.seeders === 0) return 'unseeded'
       if (isForeignSeedRow(r)) return 'foreign'
       return 'recommended'

@@ -727,3 +727,29 @@ test('Round-2 regressions: Ep 1 single-ep guard, baked crown/order parity, disjo
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('a batch of a part of the season is offered only for its episodes, and an unconfirmed name only as a possible match', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-parts-'))
+  try {
+    const row = (c, name, extra) => ({ btih: HEX(c), kind: 'torrent', name, seeders: 9, size: 9e9, isBatch: true, terms: [{ text: '1080p', kind: 'resolution' }], ...extra })
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [
+      row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
+      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n')
+    const menus = path.join(tmp, 'work-menus.jsonl')
+    fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    const at = (ep) => store.getRankPayload(7, ep).sections.recommended.map((r) => r.hash[0]).join('')
+    assert.deepEqual([1, 13, 14, 26].map(at), ['ac', 'ac', 'bc', 'bc'])
+    const p = store.getRankPayload(7, 14)
+    assert.deepEqual([p.sections.possible.map((r) => r.hash?.[0] || r.kind), p.sections.usenet.length], [['e', 'f'], 0])
+    assert.ok(p.autoplay?.includes(HEX('b')), 'a possible match never plays by itself')
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
