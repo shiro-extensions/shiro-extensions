@@ -762,6 +762,72 @@ export function createLocalIndexServer (opts = {}) {
         return sendJson(req, res, 200, { updatedAt: stats.lastPrebuildAt || stats.startedAt, events: recentEvents })
       }
 
+      // Additive delta sync stream for clients maintaining an emergency local fallback cache:
+      // GET /sync/delta.ndjson?since=<epochMs>&limit=<n>
+      if (req.method === 'GET' && parts.length === 2 && parts[0] === 'sync' && parts[1] === 'delta.ndjson') {
+        const sinceRaw = Number(url.searchParams.get('since') || 0)
+        const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0
+        const limitRaw = Number(url.searchParams.get('limit') || 250)
+        const limit = Math.max(1, Math.min(500, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 250))
+        const root = path.join(dataDir, 'anilist')
+        const items = []
+        if (fs.existsSync(root)) {
+          for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+            if (!d.isDirectory()) continue
+            const id = Number(d.name)
+            if (!Number.isSafeInteger(id) || id <= 0) continue
+            const dirPath = path.join(root, d.name)
+            for (const f of fs.readdirSync(dirPath)) {
+              const m = /^(\d+)\.rank\.json\.gz$/.exec(f)
+              if (!m) continue
+              const ep = Number(m[1])
+              if (!Number.isSafeInteger(ep) || ep <= 0) continue
+              const full = path.join(dirPath, f)
+              let mtimeMs = 0
+              try { mtimeMs = Math.floor(fs.statSync(full).mtimeMs) } catch { continue }
+              if (mtimeMs > since) items.push({ id, ep, mtimeMs, file: full })
+            }
+          }
+        }
+        items.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.id - b.id) || (a.ep - b.ep))
+        const hasMore = items.length > limit
+        const batch = items.slice(0, limit)
+        const lines = []
+        let nextSince = since
+        for (const it of batch) {
+          try {
+            const raw = zlib.gunzipSync(fs.readFileSync(it.file)).toString('utf8')
+            const payload = JSON.parse(raw)
+            if (!payload || !payload.sections) continue
+            lines.push(JSON.stringify({ type: 'ep', id: it.id, ep: it.ep, mtimeMs: it.mtimeMs, payload }))
+            if (it.mtimeMs > nextSince) nextSince = it.mtimeMs
+          } catch {}
+        }
+        lines.push(JSON.stringify({
+          type: 'done',
+          serverTime: Date.now(),
+          since,
+          nextSince,
+          hasMore,
+          count: lines.length
+        }))
+        const bodyBuf = Buffer.from(lines.join('\n') + '\n', 'utf8')
+        const wantsGz = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
+        const headers = {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'access-control-allow-origin': '*',
+          'x-content-type-options': 'nosniff'
+        }
+        if (wantsGz && bodyBuf.length > 512) {
+          headers['content-encoding'] = 'gzip'
+          res.writeHead(200, headers)
+          return res.end(zlib.gzipSync(bodyBuf))
+        }
+        res.writeHead(200, headers)
+        return res.end(bodyBuf)
+      }
+
       // Fast Blu-ray bonus / subtitle / audio / OST companion lookup: GET /anime/anilist/{id}/bonuses.json
       if (req.method === 'GET' && parts[0] === 'anime' && parts[1] === 'anilist' && parts.length === 4 && parts[3] === 'bonuses.json') {
         const id = Number(parts[2])
