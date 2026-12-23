@@ -708,7 +708,9 @@ function isNzbOnlySeedRow (r) {
       ? Object.values(menuBucketRows).reduce((s, a) => s + a.length, 0)
       : 0
 
-    if (!baseRows.length && !pickRanked.length && !menuTotalCount) return null
+    // Releases whose name does not confirm the work (the seed keeps them apart from its answers)
+    const possibleRows = Array.isArray(rec?.possible) ? rec.possible : []
+    if (!baseRows.length && !pickRanked.length && !menuTotalCount && !possibleRows.length) return null
 
     const rowDedupeKey = (r) => {
       const h = String(r?.btih || r?.hash || '').toLowerCase()
@@ -811,6 +813,8 @@ function isNzbOnlySeedRow (r) {
         size: Number(r.size) > 0 ? Number(r.size) : null
       })
     }
+
+    for (const r of possibleRows) mergeEpisodeRow({ ...r, possibleReason: r.possibleReason || 'name_unconfirmed' })
 
     const winnerHash = String(rec?.answer?.pick?.winner?.hash || '').toLowerCase()
     const trustBakedOrder = Boolean(menuBucketRows && ep === 1)
