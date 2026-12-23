@@ -102,6 +102,7 @@ pnpm run seed
 | `CATCHUP_MAX_DAYS` | `30` | Maximum offline backfill window (days) per boot |
 | `RECHECK_WINDOW_HOURS` | `48` | Re-check episodes aired in the last N hours once >`RECHECK_MIN_AGE_HOURS` old to catch late fansubs/v2s |
 | `RECHECK_MIN_AGE_HOURS` | `6` | Minimum cache age (hours) before re-checking an episode inside the 48h window |
+| `SEED_CHECK_HOURS` | `24` | How often a newer published seed is looked for and loaded (`0` = only when there is none) |
 | `REFRESH_MINUTES` | `15` | Background pre-build & catch-up interval in minutes (`0` disables background sweeps; on-demand caching still works) |
 | `SITE_NAME` | `Local Pre-Built Index` | Brand name returned in `GET /site.json` |
 | `SITE_TRACKERS` | *(empty)* | Optional comma-separated BitTorrent tracker URLs advertised in `/site.json` |

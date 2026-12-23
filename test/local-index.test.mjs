@@ -753,3 +753,48 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-refresh-'))
+  const seedDir = path.join(tmp, 'seed')
+  const pack = (c) => {
+    const name = `[${c}] Cowboy Bebop - 01 [1080p].mkv`
+    const row = { btih: HEX(c), kind: 'torrent', name, size: 8e8, seeders: 12 }
+    const buf = zlib.zstdCompressSync(makeTarBuffer([
+      { name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ at: '2026-11-27T00:00:00.000Z', anilistId: 1, episode: 1, rows: [row] }) + '\n' },
+      { name: 'work-menus.jsonl', data: JSON.stringify({ anilistId: 1, episodes: 26, sections: { recommended: [row] } }) + '\n' }]))
+    return { buf, sha256: crypto.createHash('sha256').update(buf).digest('hex') }
+  }
+  let remote = pack('a')
+  let downloads = 0
+  const mockFetch = async (url) => {
+    if (String(url).endsWith('/seed.json')) return new Response(JSON.stringify({ sha256: remote.sha256 }), { status: 200 })
+    if (String(url).endsWith('/seed.tar.zst')) { downloads++; return new Response(remote.buf, { status: 200 }) }
+    throw new Error('Unexpected network call: ' + url)
+  }
+  const at = { seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: 'https://seed.example.test/seed.json', seedDir, log: () => {} }
+  await importSeed({ ...at, fetchImpl: mockFetch })
+  const app = createLocalIndexServer({ ...at, host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'cache'), sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, fetch: mockFetch })
+  const { port } = await app.start()
+  const top = async () => (await (await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json`)).json()).sections.recommended.map((r) => r.hash[0]).join('')
+  try {
+    assert.equal(await top(), 'a')
+    assert.equal(await app.refreshSeed(), false, 'the same seed is not downloaded again')
+    assert.equal(downloads, 1)
+    const good = pack('b')
+    remote = { buf: good.buf.subarray(0, good.buf.length - 9), sha256: good.sha256 }
+    assert.equal(await app.refreshSeed(), false, 'broken off')
+    assert.equal(await top(), 'a')
+    remote = { buf: good.buf, sha256: '0'.repeat(64) }
+    assert.equal(await app.refreshSeed(), false, 'not what the publisher says')
+    assert.equal(await top(), 'a')
+    remote = good
+    assert.equal(await app.refreshSeed(), true)
+    assert.equal(await top(), 'b')
+    assert.equal(fs.existsSync(path.join(seedDir, '.incoming')), false)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(seedDir, 'seed-meta.json'), 'utf8')).sha256, good.sha256)
+  } finally {
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

@@ -241,6 +241,7 @@ export async function importSeed ({
   seedDir,
   force = false,
   fetchImpl = fetch,
+  beforeSwap = null, // called when the new files are ready, right before they take the old ones' place
   log = (...a) => console.log('[seed-import]', ...a)
 } = {}) {
   const dir = path.resolve(seedDir)
@@ -279,24 +280,28 @@ export async function importSeed ({
     hash.update(chunk)
   })
 
+  // Made and checked beside the seed in use: a download that breaks off or does not match leaves that one as it is
+  const next = path.join(dir, '.incoming')
+  fs.rmSync(next, { recursive: true, force: true })
+  fs.mkdirSync(next, { recursive: true })
+  const nextFile = (rel) => path.join(next, ...rel.split('/'))
   const zstd = zlib.createZstdDecompress()
-  const extracted = await extractTarStream(nodeStream.pipe(zstd), dir, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
+  nodeStream.on('error', (e) => zstd.destroy(e))
+  const extracted = await extractTarStream(nodeStream.pipe(zstd), next, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
   const sha256 = hash.digest('hex')
 
   if (remoteMeta?.sha256 && remoteMeta.sha256 !== sha256) {
     throw new Error(`Seed SHA-256 mismatch: expected ${remoteMeta.sha256}, got ${sha256}`)
   }
-  if (!extracted.includes(ANSWERS_REL) || !fs.existsSync(answersFile)) {
+  if (!extracted.includes(ANSWERS_REL) || !fs.existsSync(nextFile(ANSWERS_REL))) {
     throw new Error(`Seed archive did not contain ${ANSWERS_REL}`)
   }
 
   log(`extracted ${(bytes / (1024 * 1024)).toFixed(1)} MB (${sha256.slice(0, 12)}), indexing episodes ...`)
-  const idx = await buildAnswersIndex(answersFile, indexFile)
-  const workMenusFile = path.join(dir, WORK_MENUS_REL)
-  const workMenusIndexFile = path.join(dir, 'work-menus.idx.json')
+  const idx = await buildAnswersIndex(nextFile(ANSWERS_REL), path.join(next, 'answers.idx.json'))
   let workMenusIndexed = 0
-  if (extracted.includes(WORK_MENUS_REL) && fs.existsSync(workMenusFile)) {
-    const wmIdx = await buildWorkMenusIndex(workMenusFile, workMenusIndexFile)
+  if (extracted.includes(WORK_MENUS_REL)) {
+    const wmIdx = await buildWorkMenusIndex(nextFile(WORK_MENUS_REL), path.join(next, 'work-menus.idx.json'))
     workMenusIndexed = wmIdx.worksIndexed
   }
   const meta = {
@@ -309,7 +314,15 @@ export async function importSeed ({
     ...(workMenusIndexed ? { workMenusIndexed } : {}),
     ...idx
   }
+  await beforeSwap?.()
+  fs.rmSync(metaFile, { force: true }) // written last: without it the next start imports again
+  for (const rel of [...extracted, 'answers.idx.json', ...(workMenusIndexed ? ['work-menus.idx.json'] : [])]) {
+    const to = path.join(dir, ...rel.split('/'))
+    fs.mkdirSync(path.dirname(to), { recursive: true })
+    fs.renameSync(nextFile(rel), to)
+  }
   fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
+  fs.rmSync(next, { recursive: true, force: true })
   log(`ready: ${idx.episodesIndexed} episodes indexed (${idx.withRows} with rows) in ${meta.elapsedSec}s`)
   return { skipped: false, ...meta }
 }

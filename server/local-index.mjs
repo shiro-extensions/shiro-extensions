@@ -13,6 +13,7 @@
  *   WATCH_ANILIST_IDS  Optional comma-separated AniList IDs to pre-build ahead of time
  *   PREBUILD_AIRING    Set "1" (default) to pre-build currently airing episodes from AniList
  *   PREBUILD_LIMIT     Max airing shows to pre-build per sweep (default: 25)
+ *   SEED_CHECK_HOURS   How often a newer seed is looked for (default: 24, 0 = only when there is none)
  *   REFRESH_MINUTES    Background pre-build interval in minutes (default: 15, 0 = off)
  *   SITE_NAME          Display brand in /site.json (default: Local Pre-Built Index)
  *   SITE_TRACKERS      Optional comma-separated tracker URLs advertised in /site.json
@@ -148,6 +149,7 @@ export function createLocalIndexServer (opts = {}) {
   const prebuildAiring = (opts.prebuildAiring ?? process.env.PREBUILD_AIRING ?? '1') !== '0'
   const prebuildLimit = Math.max(1, Math.min(100, Number(opts.prebuildLimit ?? process.env.PREBUILD_LIMIT ?? 25) || 25))
   const refreshMinutes = Math.max(0, Number(opts.refreshMinutes ?? process.env.REFRESH_MINUTES ?? 15) || 0)
+  const seedCheckHours = Math.max(0, Number(opts.seedCheckHours ?? process.env.SEED_CHECK_HOURS ?? 24) || 0)
   const catchupEnabled = (opts.catchupEnabled ?? process.env.CATCHUP_ENABLED ?? '1') !== '0'
   const catchupMaxDays = Math.max(1, Math.min(90, Number(opts.catchupMaxDays ?? process.env.CATCHUP_MAX_DAYS ?? 30) || 30))
   const recheckWindowHours = Math.max(0, Math.min(168, Number(opts.recheckWindowHours ?? process.env.RECHECK_WINDOW_HOURS ?? 48) || 48))
@@ -202,6 +204,7 @@ export function createLocalIndexServer (opts = {}) {
   const queue = []
   let queueRunning = false
   let prebuildTimer = null
+  let seedTimer = null
   const stats = {
     startedAt: new Date().toISOString(),
     cachedFiles: 0,
@@ -285,6 +288,30 @@ export function createLocalIndexServer (opts = {}) {
     stats.builtCount++
     writeLatestSnapshot(id, ep, wrapped)
     return entry
+  }
+
+  /** Imports the published seed when it is another one than ours (or we have none), and serves it from then on. */
+  async function refreshSeed () {
+    if (!seedUrl || seedImporting) return false
+    seedImporting = true
+    try {
+      // Windows cannot replace a file that is open; elsewhere the old seed answers until the new one is loaded
+      const beforeSwap = process.platform === 'win32' ? () => seedStore.close() : null
+      const r = await importSeed({ seedUrl, seedMetaUrl, seedDir, fetchImpl, log, beforeSwap })
+      if (r.skipped && seedStore.ready) return false
+      seedStore.reload()
+      mem.clear() // answers made from the old seed
+      stats.seedEpisodes = seedStore.count
+      log(`seed hot-loaded: ${seedStore.count} episodes ready for millisecond lookups`)
+      return true
+    } catch (err) {
+      stats.lastError = `seed import: ${String(err?.message || err)}`
+      log(stats.lastError)
+      if (!seedStore.ready) seedStore.reload()
+      return false
+    } finally {
+      seedImporting = false
+    }
   }
 
   const recentEvents = []
@@ -945,6 +972,7 @@ export function createLocalIndexServer (opts = {}) {
     buildEpisode,
     catchupSweep,
     prebuildSweep,
+    refreshSeed,
     readCached,
     writeCached,
     stats,
@@ -955,18 +983,13 @@ export function createLocalIndexServer (opts = {}) {
       log(`listening on http://${host}:${boundPort} (cache: ${dataDir}, seed: ${seedStore.count} eps, sources: ${hasSources ? (sourcesUrl || 'FEED_URLS') : 'not set'})`)
       if (sourcesUrl) refreshManifestTrackers().catch(() => {})
       if (seedUrl && !seedStore.ready && !seedImporting) {
-        seedImporting = true
-        importSeed({ seedUrl, seedMetaUrl, seedDir, fetchImpl, log })
-          .then(() => {
-            seedStore.reload()
-            stats.seedEpisodes = seedStore.count
-            log(`seed hot-loaded: ${seedStore.count} episodes ready for millisecond lookups`)
-          })
-          .catch((err) => {
-            stats.lastError = `seed import: ${String(err?.message || err)}`
-            log(stats.lastError)
-          })
-          .finally(() => { seedImporting = false })
+        refreshSeed()
+      } else if (seedCheckHours > 0) {
+        setTimeout(refreshSeed, 60_000).unref()
+      }
+      if (seedCheckHours > 0) {
+        seedTimer = setInterval(refreshSeed, seedCheckHours * 3600_000)
+        seedTimer.unref()
       }
       if (refreshMinutes > 0 && hasSources) {
         setTimeout(() => prebuildSweep().catch(() => {}), 30_000).unref()
@@ -977,6 +1000,7 @@ export function createLocalIndexServer (opts = {}) {
     },
     async stop () {
       if (prebuildTimer) clearInterval(prebuildTimer)
+      if (seedTimer) clearInterval(seedTimer)
       seedStore.close()
       await new Promise((resolve) => server.close(resolve))
     }
