@@ -798,3 +798,33 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('the delta for phones comes in bounded batches and loses nothing between them', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-delta-'))
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, deltaMaxBytes: 3000, log: () => {} })
+  for (let ep = 1; ep <= 9; ep++) {
+    app.writeCached(5, ep, { sections: { recommended: [{ title: 'x'.repeat(900) }] } })
+    const at = new Date(1_700_000_000_000 + Math.ceil(ep / 3) * 1000) // three at a time
+    fs.utimesSync(path.join(tmp, 'anilist/5', `${ep}.rank.json.gz`), at, at)
+  }
+  const { port } = await app.start()
+  try {
+    const got = []
+    let since = 0
+    let asked = 0
+    for (let more = true; more; asked++) {
+      const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${since}`)).text()).trim().split('\n').map((l) => JSON.parse(l))
+      const done = lines.pop()
+      assert.ok(lines.length <= 6, 'a batch is bounded')
+      got.push(...lines.map((l) => l.ep))
+      since = done.nextSince
+      more = done.hasMore
+      assert.ok(asked < 9)
+    }
+    assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert.ok(asked > 1)
+  } finally {
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

@@ -149,6 +149,7 @@ export function createLocalIndexServer (opts = {}) {
   const prebuildAiring = (opts.prebuildAiring ?? process.env.PREBUILD_AIRING ?? '1') !== '0'
   const prebuildLimit = Math.max(1, Math.min(100, Number(opts.prebuildLimit ?? process.env.PREBUILD_LIMIT ?? 25) || 25))
   const refreshMinutes = Math.max(0, Number(opts.refreshMinutes ?? process.env.REFRESH_MINUTES ?? 15) || 0)
+  const deltaMaxBytes = Math.max(1, Number(opts.deltaMaxBytes ?? 8 * 1024 * 1024))
   const seedCheckHours = Math.max(0, Number(opts.seedCheckHours ?? process.env.SEED_CHECK_HOURS ?? 24) || 0)
   const catchupEnabled = (opts.catchupEnabled ?? process.env.CATCHUP_ENABLED ?? '1') !== '0'
   const catchupMaxDays = Math.max(1, Math.min(90, Number(opts.catchupMaxDays ?? process.env.CATCHUP_MAX_DAYS ?? 30) || 30))
@@ -817,13 +818,16 @@ export function createLocalIndexServer (opts = {}) {
           }
         }
         items.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.id - b.id) || (a.ep - b.ep))
-        const hasMore = items.length > limit
-        const batch = items.slice(0, limit)
         const lines = []
         let nextSince = since
-        for (const it of batch) {
+        let hasMore = false
+        let bytes = 0
+        for (const it of items) {
+          // A batch ends at its size, never between two files of the same moment: the next one asks for what is newer
+          if ((lines.length >= limit || bytes >= deltaMaxBytes) && it.mtimeMs > nextSince) { hasMore = true; break }
           try {
-            const raw = zlib.gunzipSync(fs.readFileSync(it.file)).toString('utf8')
+            const raw = zlib.gunzipSync(fs.readFileSync(it.file), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
+            bytes += raw.length
             const payload = JSON.parse(raw)
             if (!payload || !payload.sections) continue
             lines.push(JSON.stringify({ type: 'ep', id: it.id, ep: it.ep, mtimeMs: it.mtimeMs, payload }))
