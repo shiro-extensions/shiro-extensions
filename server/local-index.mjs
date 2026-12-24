@@ -227,7 +227,10 @@ export function createLocalIndexServer (opts = {}) {
     return path.join(dataDir, 'anilist', String(id), `${ep}.rank.json.gz`)
   }
 
-  async function readCached (id, ep) {
+  const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
+  const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
+  /** `thin`: also a seed answer of possible matches only, which a live lookup may better (where there are sources to ask). */
+  async function readCached (id, ep, { thin = false } = {}) {
     const key = `${id}:${ep}`
     const hit = mem.get(key)
     if (hit) {
@@ -248,7 +251,7 @@ export function createLocalIndexServer (opts = {}) {
     }
     if (seedStore.ready) {
       const rawPayload = seedStore.getRankPayload(id, ep, { trackers: effectiveTrackers() })
-      if (rawPayload) {
+      if (rawPayload && (thin || !hasSources || holdsMore(rawPayload))) {
         let formatted = rawPayload
         if (typeof ext.formatSeedPayload === 'function') {
           try {
@@ -262,8 +265,10 @@ export function createLocalIndexServer (opts = {}) {
         const json = JSON.stringify(wrapped)
         const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
         const entry = { json, gz, builtAt: wrapped.builtAt, cacheSource: 'seed' }
-        mem.set(key, entry)
-        if (mem.size > 500) mem.delete(mem.keys().next().value)
+        if (!thin) { // else asked for again next time
+          mem.set(key, entry)
+          if (mem.size > 500) mem.delete(mem.keys().next().value)
+        }
         stats.seedHits++
         return entry
       }
@@ -434,10 +439,15 @@ export function createLocalIndexServer (opts = {}) {
         onPartial: (list) => notify('partial', list)
       })
       if (!payload || !payload.sections) return null
+      if (!holdsMore(payload)) { const known = await readCached(id, ep, { thin: true }); if (known) return known }
       const saved = writeCached(id, ep, payload)
       stats.cachedFiles = countDiskFiles()
       return saved
-    })().finally(() => {
+    })().then(async (found) => found ?? await readCached(id, ep, { thin: true }), async (err) => {
+      const known = await readCached(id, ep, { thin: true })
+      if (known) return known
+      throw err
+    }).finally(() => {
       inflight.delete(key)
       inflightSubs.delete(key)
     })

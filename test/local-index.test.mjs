@@ -800,6 +800,43 @@ test('an import beside a server that has the seed open replaces it, and one that
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
+test('an import that was killed between two files leaves a whole seed', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-killed-'))
+  const answers = path.join(dir, 'live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  const line = (c, more = '') => JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(c), name: `[G${more}] Show - 01`, seeders: 3 }] }) + '\n'
+  fs.writeFileSync(answers, line('a'))
+  const idx = await buildAnswersIndex(answers, path.join(dir, 'answers.idx.json'))
+  fs.writeFileSync(path.join(dir, 'seed-meta.json'), JSON.stringify(idx))
+  for (const f of [answers, path.join(dir, 'answers.idx.json'), path.join(dir, 'seed-meta.json')]) fs.renameSync(f, `${f}.old`)
+  fs.writeFileSync(answers, line('b', 'roup with a longer name'))
+  const store = openSeedStore(dir)
+  assert.equal(store.getRankPayload(1, 1)?.sections.recommended[0].hash[0], 'a')
+  store.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an episode with only possible matches is looked up live, and keeps them if that finds nothing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-thin-'))
+  const answers = path.join(tmp, 's/live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 3, possibleReason: 'name_unconfirmed' }] }) + '\n')
+  const idx = await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json'))
+  fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...idx }))
+  let asked = 0
+  const make = (sourcesUrl) => createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, sourcesUrl), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: sourcesUrl === 'off' ? 'off' : 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {},
+    fetch: async (u) => { if (/anilist/.test(String(u))) asked++; return new Response('{}', { status: 503 }) } })
+  for (const [sources, live] of [['off', false], ['on', true]]) {
+    asked = 0
+    const app = make(sources)
+    const { port } = await app.start()
+    const res = await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json`)
+    assert.deepEqual([res.status, (await res.json()).sections.possible.length, asked > 0], [200, 1, live], sources)
+    await app.stop()
+  }
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-refresh-'))
   const seedDir = path.join(tmp, 'seed')
@@ -957,6 +994,21 @@ test('the delta leaves the last moments for the next request, and sees every lat
     await app.stop()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('a folder that changed a moment ago is not remembered: the clock of a disk has ticks', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-tick-'))
+  const clock = 1_700_000_009_000
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, now: () => clock, log: () => {} })
+  const put = (ep) => { app.writeCached(1, ep, { sections: {} }); for (const f of [`anilist/1/${ep}.rank.json.gz`, 'anilist/1']) fs.utimesSync(path.join(tmp, f), (clock - 1000) / 1000, (clock - 1000) / 1000) }
+  put(1)
+  const { port } = await app.start()
+  const ask = async () => (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=0`)).text()).trim().split('\n').map((x) => JSON.parse(x)).filter((x) => x.ep).map((x) => x.ep)
+  assert.deepEqual(await ask(), [1])
+  put(2) // in the same tick: the folder looks as before
+  assert.deepEqual((await ask()).sort(), [1, 2])
+  await app.stop()
+  fs.rmSync(tmp, { recursive: true, force: true })
 })
 
 test('a server stopped while a seed comes in opens nothing again', async () => {

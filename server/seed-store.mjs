@@ -510,6 +510,22 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
 /**
  * Open an indexed seed directory for sub-millisecond `(anilistId, episode)` lookups.
  */
+/** An import that was killed while the files changed places: the old ones are complete beside the new, and come back. */
+function putBackMoved (dir) {
+  const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
+  const meta = all[all.length - 1]
+  if (fs.existsSync(meta) || !fs.existsSync(`${meta}.old`)) return
+  const busy = fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now
+    const pid = Number(f.match(/^\.incoming\.(\d+)$/)?.[1])
+    if (!pid || pid === process.pid) return false
+    try { process.kill(pid, 0); return true } catch (e) { return e.code !== 'ESRCH' }
+  })
+  if (busy) return
+  for (const f of all) {
+    if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f)
+  }
+}
+
 export function openSeedStore (seedDir) {
   const dir = path.resolve(seedDir)
   const indexFile = path.join(dir, 'answers.idx.json')
@@ -528,6 +544,7 @@ export function openSeedStore (seedDir) {
 
   function load () {
     close()
+    try { putBackMoved(dir) } catch {}
     if (!fs.existsSync(indexFile) || !fs.existsSync(answersFile)) return false
     try {
       const parsed = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
