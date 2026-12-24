@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream'
 import { createLocalIndexServer } from '../server/local-index.mjs'
 import { importSeed, extractTarStream, openSeedStore, buildAnswersIndex, buildWorkMenusIndex } from '../server/seed-store.mjs'
 import extension from '../sources/release-index.js'
+import client from '../sources/release-index.js?app' // the same once more: the app beside the one the server searches with
 
 const HEX = (c) => c.repeat(40)
 
@@ -908,6 +909,36 @@ test('an episode with only possible matches is looked up live, and keeps them if
     await app.stop()
   }
   fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('the app shows the possible matches at once, and the surer answer of a live lookup as soon as it is there', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-due-'))
+  const answers = path.join(tmp, 's/live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, [1, 2].map((episode) => JSON.stringify({ anilistId: 1, episode, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 3, possibleReason: 'name_unconfirmed' }] }) + '\n').join(''))
+  fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json')) }))
+  const { list } = extension
+  const { settings } = client
+  let asked = 0
+  extension.list = async ({ episode }) => { asked++; return { sections: { recommended: episode === 1 ? [{ key: HEX('b'), hash: HEX('b'), kind: 'torrent', title: '[S] Show - 01', seeders: 9 }] : [], possible: [] } } }
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'd'), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {}, resolveMedia: async () => ({ id: 1, title: { romaji: 'Show' }, episodes: 2 }) })
+  try {
+    const { port } = await app.start()
+    const url = `http://127.0.0.1:${port}`
+    const read = async (ep) => { const r = await fetch(`${url}/anime/anilist/1/${ep}.rank.json?cachedOnly=1`); await r.arrayBuffer(); return [r.status, r.headers.get('x-local-stale'), r.headers.get('cache-control')] }
+    assert.deepEqual([await read(1), await read(1), asked], [[200, '1', 'no-store'], [200, '1', 'no-store'], 0], 'reading alone asks no site')
+    client.settings = { indexUrl: url }
+    const partial = []
+    const search = async (episode) => { const s = (await client.list({ anilistId: 1, episode, media: { id: 1 } }, { onProgress () {}, onPartial: (l) => partial.push(l.sections) })).sections; return [s.recommended.length, (s.possible || []).length] }
+    assert.deepEqual([await search(1), partial[0].possible.length, partial[0].recommended.length, asked], [[1, 0], 1, 0, 1])
+    assert.deepEqual([await search(2), await search(2), asked], [[0, 1], [0, 1], 2], 'nothing better: they stay, and it is not asked for again')
+    assert.deepEqual([await read(1), await read(2)], [[200, null, 'public, max-age=60'], [200, null, 'public, max-age=60']])
+  } finally {
+    Object.assign(extension, { list })
+    client.settings = settings
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('what a live lookup found as possible hides no surer answer of a later seed, and is asked again after a while', async () => {

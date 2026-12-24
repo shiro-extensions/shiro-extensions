@@ -741,14 +741,16 @@ export function createLocalIndexServer (opts = {}) {
     return res.end(body)
   }
 
-  function sendCached (req, res, entry) {
+  /** `stale`: a live lookup may have a better answer. */
+  function sendCached (req, res, entry, stale = false) {
     const wantsGz = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
     const headers = {
       'content-type': 'application/json; charset=utf-8',
       'access-control-allow-origin': '*',
-      'cache-control': 'public, max-age=60',
+      'cache-control': stale ? 'no-store' : 'public, max-age=60',
       'x-content-type-options': 'nosniff',
-      'x-local-cache': entry.cacheSource || 'hit'
+      'x-local-cache': entry.cacheSource || 'hit',
+      ...(stale ? { 'x-local-stale': '1', 'access-control-expose-headers': 'x-local-stale' } : {})
     }
     if (wantsGz) {
       headers['content-encoding'] = 'gzip'
@@ -972,10 +974,8 @@ export function createLocalIndexServer (opts = {}) {
           if (cached) return sendCached(req, res, cached)
           if (url.searchParams.get('cachedOnly') === '1') {
             const possible = await readCached(id, ep, { thin: true })
-            if (possible) { // shown at once; the next visit may have more
-              if (hasSources && !(thinUntil.get(`${id}:${ep}`) > nowFn())) enqueue(id, ep)
-              return sendCached(req, res, possible)
-            }
+            // Shown at once; the app asks for a live lookup itself while this says that one is due
+            if (possible) return sendCached(req, res, possible, hasSources && !(thinUntil.get(`${id}:${ep}`) > nowFn()))
             return sendJson(req, res, 404, { error: 'cache miss', cachedOnly: true })
           }
           if (!hasSources) return sendJson(req, res, 404, { error: 'no cached file yet and no sources configured' })
