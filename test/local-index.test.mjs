@@ -792,10 +792,10 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     assert.equal(downloads, 1)
     const metaFile = path.join(seedDir, 'seed-meta.json')
     const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
-    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, sha256: 'built here', generatedAt: '2026-12-24T00:00:00.000Z' }))
+    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, sha256: 'built here', builtHere: true, generatedAt: '2026-12-24T00:00:00.000Z' }))
     assert.equal(await app.refreshSeed(), false, 'a seed built here and not published yet is not replaced by an older one')
     assert.equal(downloads, 1)
-    fs.writeFileSync(metaFile, JSON.stringify(meta))
+    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, generatedAt: '2999-01-01T00:00:00.000Z' }))
     const good = pack('b')
     remote = { buf: good.buf.subarray(0, good.buf.length - 9), sha256: good.sha256 }
     assert.equal(await app.refreshSeed(), false, 'broken off')

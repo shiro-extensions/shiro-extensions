@@ -280,7 +280,8 @@ async function importSeedFiles ({
       if (!remoteMeta?.sha256 || localMeta?.sha256 === remoteMeta.sha256) {
         return { skipped: true, alreadyUpToDate: true, ...localMeta }
       }
-      if (Date.parse(localMeta?.generatedAt) > Date.parse(remoteMeta.generatedAt)) { // built here and not published yet
+      // Built here (scripts/rebuild-seed.mjs says so) and not published yet. A downloaded one always gives way: a wrong date must not keep it for good
+      if (localMeta?.builtHere === true && Date.parse(localMeta.generatedAt) > Date.parse(remoteMeta.generatedAt)) {
         log(`the seed in use is newer (${localMeta.generatedAt}) than the published one (${remoteMeta.generatedAt})`)
         return { skipped: true, alreadyUpToDate: true, ...localMeta }
       }
