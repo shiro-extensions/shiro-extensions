@@ -341,7 +341,7 @@ async function importSeedFiles ({
   }
   await beforeSwap?.()
   // Without its index a seed is not opened: whatever stops this between two files, the next start imports again
-  for (const f of [metaFile, indexFile, path.join(dir, 'work-menus.idx.json')]) fs.rmSync(f, { force: true })
+  for (const f of [metaFile, indexFile, path.join(dir, 'work-menus.idx.json'), path.join(dir, BONUSES_REL)]) fs.rmSync(f, { force: true })
   for (const rel of [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']) {
     const to = path.join(dir, ...rel.split('/'))
     fs.mkdirSync(path.dirname(to), { recursive: true })
