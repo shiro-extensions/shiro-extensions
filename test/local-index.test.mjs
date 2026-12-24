@@ -770,6 +770,19 @@ test('a batch of a part of the season is offered only for its episodes, and an u
   }
 })
 
+test('possible matches come last where all are listed together', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-raw-'))
+  const answers = path.join(dir, 'live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX('b'), kind: 'torrent', name: '[G] Show - 01', seeders: 0 }], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 9, possibleReason: 'name_unconfirmed' }] }) + '\n')
+  fs.writeFileSync(path.join(dir, 'seed-meta.json'), JSON.stringify(await buildAnswersIndex(answers, path.join(dir, 'answers.idx.json'))))
+  const store = openSeedStore(dir)
+  const s = store.getRankPayload(1, 1).sections
+  assert.deepEqual([s.possible.length, s.unseeded.length, s.raw.map((r) => r.hash[0])], [1, 1, ['b', 'a']])
+  store.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('a download that is no archive is not read to its end', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-page-'))
   let cancelled = false

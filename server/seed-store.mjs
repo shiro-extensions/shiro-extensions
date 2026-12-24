@@ -953,7 +953,7 @@ function isNzbOnlySeedRow (r) {
       }
     }
 
-    const raw = [...recommended, ...usenet, ...external, ...foreign, ...possible, ...unseeded]
+    const raw = [...recommended, ...usenet, ...external, ...foreign, ...unseeded, ...possible]
     const autoplayRow = recommended[0] || foreign[0] || null
 
     return {
