@@ -311,7 +311,7 @@ export function createLocalIndexServer (opts = {}) {
     } catch (err) {
       stats.lastError = `seed import: ${String(err?.message || err)}`
       log(stats.lastError)
-      if (!seedStore.ready) seedStore.reload()
+      if (!seedStore.ready && !stopped) seedStore.reload()
       if (!seedStore.ready && !stopped) { // nothing to serve from: not only tomorrow
         clearTimeout(seedSoon)
         seedSoon = setTimeout(refreshSeed, seedRetryMs)
@@ -844,7 +844,8 @@ export function createLocalIndexServer (opts = {}) {
           }
         }
         // A file's cursor lies between its moment and the next one (a double holds 4096 steps of a millisecond here) and depends on nothing but
-        // the file: a batch can end within a moment, and what others do meanwhile moves nobody
+        // the file: a batch can end within a moment, and what others do meanwhile moves nobody. The few files on one step (of 10,000 restored in one
+        // moment, 2 or 3) come together, also over the limit
         items.sort((a, b) => (a.at - b.at) || (a.id - b.id) || (a.ep - b.ep))
         const lines = []
         let nextSince = since

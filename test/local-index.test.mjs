@@ -742,7 +742,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
-      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 11, episodes: null, sections: { possible: [row('1', '[X] Long - 1100 [1080p].mkv', { isBatch: false, episodeNumber: 1100, possibleReason: 'name_unconfirmed' }), row('2', '[X] Long - 01 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
@@ -758,6 +758,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     assert.deepEqual([only.sections.possible[0].type, only.sections.possible[0].cardType, only.sections.possible[0].crown], ['alt', 'default', null], 'and wears no crown')
     const shown = await extension.formatSeedPayload(only, { media: { id: 8, episodes: 1 }, episode: 1 })
     assert.equal(shown.sections.possible[0].labels.some((l) => l.text === 'Best'), false)
+    assert.deepEqual([1, 2].map((ep) => store.getRankPayload(11, ep)?.sections.possible.length ?? 0), [1, 0], 'a menu without an episode count shows no later episode under the first')
     const proved = store.getRankPayload(9, 2).sections
     assert.deepEqual([proved.possible.length, proved.recommended.map((r) => r.hash[0])], [0, ['9']], 'unsure for the work, proved for this episode')
     store.close()
@@ -923,6 +924,26 @@ test('the delta leaves the last moments for the next request, and sees every lat
     await app.stop()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('a server stopped while a seed comes in opens nothing again', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-stop-'))
+  const answers = path.join(tmp, 's/live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, [1, 2].map((episode) => JSON.stringify({ anilistId: 1, episode, rows: [{ btih: HEX(String(episode)), name: `[G] Show - 0${episode}`, seeders: 3 }] }) + '\n').join(''))
+  const idx = await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json'))
+  fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...idx }))
+  let fail
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'c'), seedDir: path.join(tmp, 's'), seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: 'https://seed.example.test/seed.json',
+    sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, log: () => {}, fetch: (u) => String(u).endsWith('.zst') ? new Promise((resolve, reject) => { fail = reject }) : Promise.resolve(new Response(JSON.stringify({ sha256: 'y' }), { status: 200 })) })
+  assert.ok(await app.readCached(1, 1))
+  const refresh = app.refreshSeed()
+  for (let i = 0; i < 100 && !fail; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+  await app.stop()
+  fail(new Error('aborted'))
+  await refresh
+  assert.equal(await app.readCached(1, 2), null)
+  fs.rmSync(tmp, { recursive: true, force: true })
 })
 
 test('a first seed that cannot be had is asked for again soon, and a long check interval is no flood', async () => {

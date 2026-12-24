@@ -713,7 +713,7 @@ function isNzbOnlySeedRow (r) {
           if (Array.isArray(r.episodeRange) && (ep < r.episodeRange[0] || ep > r.episodeRange[1])) return false
           if (ep === 1) {
             // Only a possible one whose number goes past the season may be its first
-            if (isWrongSingleEpForEp1(r, { fromMenu: true }) && !(bucketName === 'possible' && Number(r.episodeNumber ?? extractSingleEpFromTitle(r.name || r.title || '')) > Number(menu.episodes || 1))) return false
+            if (isWrongSingleEpForEp1(r, { fromMenu: true }) && !(bucketName === 'possible' && Number(r.episodeNumber ?? extractSingleEpFromTitle(r.name || r.title || '')) > (Number(menu.episodes) || Infinity))) return false
             return true
           }
           return r.isBatch !== false
