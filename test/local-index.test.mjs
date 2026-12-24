@@ -786,6 +786,8 @@ test('possible matches come last where all are listed together', async () => {
   assert.deepEqual(JSON.parse((await app.readCached(1, 1)).json).sections.raw.map((r) => r.hash[0]), ['b', 'a'])
   const [p, u] = [{ key: 'p', hash: HEX('c') }, { key: 'u', hash: HEX('d') }]
   assert.deepEqual(JSON.parse(app.writeCached(2, 1, { sections: { recommended: [], possible: [p], unseeded: [u], raw: [p, u] } }).json).sections.raw.map((r) => r.key), ['u', 'p'], 'a live answer too')
+  const [nameless, outside] = [{ title: 'Possible', hash: '' }, { title: 'External', hash: '' }]
+  assert.deepEqual(JSON.parse(app.writeCached(3, 1, { sections: { recommended: [], external: [outside], possible: [nameless], raw: [nameless, outside] } }).json).sections.raw.map((r) => r.title), ['External', 'Possible'], 'rows without a hash too')
   fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 9 }] }) + '\n')
   await buildAnswersIndex(answers, path.join(dir, 'answers.idx.json'))
   const other = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(dir, 'data2'), seedDir: dir, seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {} })
@@ -880,6 +882,43 @@ test('what only the new seed brought does not stay beside the old one', async ()
   store.close()
   fs.renameSync(path.join(dir, 'x'), path.join(dir, 'seed-meta.json'))
   assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'live', 'seed-meta.json'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an import after a killed one starts from the whole old seed, and two do not mix', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-twice-'))
+  const answers = path.join(dir, 'live/serve/live/episode-answers.jsonl')
+  const line = (c, name) => JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(c), name, seeders: 3 }] }) + '\n'
+  const bring = (c, name) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data: line(c, name) }])), { status: 200 }) })
+  const top = () => { const s = openSeedStore(dir); const h = s.getRankPayload(1, 1)?.sections.recommended[0]?.hash?.[0]; s.close(); return h }
+  const files = [answers, path.join(dir, 'answers.idx.json'), path.join(dir, 'seed-meta.json')]
+  await bring('a', '[a] Show - 01')
+  // Killed with the new answers in place; the next one stops half way
+  for (const f of files) fs.renameSync(f, `${f}.old`)
+  fs.writeFileSync(answers, line('b', '[b] Show - 01 with a much longer name'))
+  const rename = fs.renameSync
+  fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
+  try { await assert.rejects(bring('c', '[c] Show - 01')) } finally { fs.renameSync = rename }
+  assert.equal(top(), 'a')
+  // Another process is at it (this one's parent stands in for it), and then no more
+  const marker = path.join(dir, '.swap-added.json')
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.ppid, added: [] }))
+  await assert.rejects(bring('c', '[c] Show - 01'), /another import/)
+  assert.deepEqual([top(), fs.existsSync(marker)], ['a', true])
+  fs.writeFileSync(marker, JSON.stringify({ pid: 4194300, added: [] }))
+  await bring('c', '[c] Show - 01')
+  assert.deepEqual([top(), fs.existsSync(marker)], ['c', false])
+  // A dataset build that was killed between two files is undone from what it wrote down
+  fs.renameSync(answers, `${answers}.old.7`)
+  fs.writeFileSync(answers, line('d', '[d] Show - 01 of a build'))
+  fs.writeFileSync(path.join(dir, 'bonuses.json'), '{}')
+  fs.writeFileSync(path.join(dir, '.swap.json'), JSON.stringify([[answers, `${answers}.old.7`], [path.join(dir, 'bonuses.json'), null], [files[1], `${files[1]}.old.7`]]) + '\nbegun')
+  fs.writeFileSync(path.join(dir, '.build.pid'), String(process.pid))
+  top()
+  assert.equal(fs.existsSync(path.join(dir, '.swap.json')), true, 'not while it runs')
+  fs.writeFileSync(path.join(dir, '.build.pid'), '4194300')
+  assert.equal(top(), 'c')
+  assert.deepEqual(['.swap.json', 'bonuses.json'].map((f) => fs.existsSync(path.join(dir, f))), [false, false])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -1147,7 +1186,7 @@ test('the delta for phones comes in bounded batches and loses nothing between th
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-delta-'))
   const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, deltaMaxBytes: 3000, log: () => {} })
   for (let ep = 1; ep <= 30; ep++) {
-    app.writeCached(5, ep, ep === 1 ? { pad: 'x'.repeat(9000) } : { sections: { recommended: [{ title: 'x'.repeat(900) }] } }) // the first one is no list
+    app.writeCached(5, ep, ep === 1 ? { pad: 'x'.repeat(9000) } : { sections: { recommended: [{ title: '字'.repeat(300) }] } }) // the first one is no list, and the limit counts bytes
     const at = new Date(1_700_000_000_000 + (ep < 4 ? ep * 1000 : 9000)) // most at the same moment, as after a restore
     fs.utimesSync(path.join(tmp, 'anilist/5', `${ep}.rank.json.gz`), at, at)
   }

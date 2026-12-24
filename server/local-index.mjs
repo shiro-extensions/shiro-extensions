@@ -236,8 +236,9 @@ export function createLocalIndexServer (opts = {}) {
   function possibleLast (payload) {
     const { possible, raw } = payload?.sections || {}
     if (!possible?.length || !Array.isArray(raw)) return payload
-    const last = new Set(possible.map((r) => r.key || r.hash))
-    return { ...payload, sections: { ...payload.sections, raw: [...raw.filter((r) => !last.has(r.key || r.hash)), ...possible] } }
+    const idOf = (r) => r.key || r.hash || r
+    const last = new Set(possible.map(idOf))
+    return { ...payload, sections: { ...payload.sections, raw: [...raw.filter((r) => !last.has(idOf(r))), ...possible] } }
   }
   /** `thin`: also an answer of possible matches only, which a live lookup may better (where there are sources to ask). */
   async function readCached (id, ep, { thin = false } = {}) {
@@ -905,7 +906,7 @@ export function createLocalIndexServer (opts = {}) {
             if (!Number.isSafeInteger(id) || id <= 0) continue
             for (const { ep, mtimeMs, file } of cachedFiles(path.join(root, d.name), moment)) {
               // The last moments may still get more files (a disk's clock lags a little): they come with the next request
-              if (mtimeMs >= Math.floor(since) && mtimeMs <= moment - 50) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file })
+              if (mtimeMs >= Math.floor(since) && mtimeMs <= moment - 50) items.push({ id, ep, mtimeMs, at: mtimeMs + ((id * 31 + ep) % 4095 + 1) / 4096, file })
             }
           }
         }
@@ -926,7 +927,7 @@ export function createLocalIndexServer (opts = {}) {
             const raw = zlib.gunzipSync(fs.readFileSync(it.file), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
             const payload = JSON.parse(raw)
             if (!payload || !payload.sections) continue
-            bytes += raw.length
+            bytes += Buffer.byteLength(raw)
             lines.push(JSON.stringify({ type: 'ep', id: it.id, ep: it.ep, mtimeMs: it.mtimeMs, payload }))
           } catch {}
         }

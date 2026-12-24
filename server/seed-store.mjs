@@ -293,6 +293,7 @@ async function importSeedFiles ({
     } catch {}
   }
 
+  try { putBackMoved(dir) } catch {} // what a killed one left: moved aside once more, its half would replace the whole old seed
   const t0 = Date.now()
   log(`downloading seed from ${seedUrl} ...`)
   const res = await fetchImpl(seedUrl, { signal: AbortSignal.timeout(1800_000) })
@@ -358,7 +359,12 @@ async function importSeedFiles ({
   const moved = []
   const placed = []
   // Written down first: which of them the old seed did not have, for the case that this process does not live to the end
-  fs.writeFileSync(path.join(dir, ADDED_REL), JSON.stringify(files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/'))))))
+  const added = JSON.stringify({ pid: process.pid, added: files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/')))) })
+  try { fs.writeFileSync(path.join(dir, ADDED_REL), added, { flag: 'wx' }) } catch (e) {
+    if (e.code !== 'EEXIST') throw e
+    if (swapOf(dir).running) throw new Error('another import is putting its files in place')
+    fs.writeFileSync(path.join(dir, ADDED_REL), added)
+  }
   try {
     for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ...files])) {
       const to = path.join(dir, ...rel.split('/'))
@@ -524,7 +530,32 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
  * Open an indexed seed directory for sub-millisecond `(anilistId, episode)` lookups.
  */
 /** An import that was killed while the files changed places: the old ones are complete beside the new, and come back. Killed after that, they go. */
+const isAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code !== 'ESRCH' } }
+/** What an import wrote down before it swapped files, and whether another process is still at it. */
+function swapOf (dir) {
+  let it = {}
+  try { it = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')) } catch {}
+  return { added: Array.isArray(it?.added) ? it.added : [], running: Number(it?.pid) > 0 && it.pid !== process.pid && isAlive(it.pid) }
+}
+/** A dataset build (put-in-place.mjs of the release index) that was killed while its files changed places here: undone from what it wrote down. */
+function undoKilledBuild (dir) {
+  const log = path.join(dir, '.swap.json')
+  if (!fs.existsSync(log)) return
+  const builder = Number(fs.existsSync(path.join(dir, '.build.pid')) && fs.readFileSync(path.join(dir, '.build.pid'), 'utf8'))
+  if (builder && isAlive(builder)) return
+  const [list, begun] = fs.readFileSync(log, 'utf8').split('\n')
+  const moves = begun ? JSON.parse(list) : []
+  if (!moves.every(([to]) => path.resolve(to).startsWith(dir + path.sep))) return // built under another path: its next run undoes it
+  for (const [to, aside] of moves.reverse()) {
+    if (!aside) fs.rmSync(to, { force: true })
+    else if (fs.existsSync(aside)) { fs.renameSync(aside, to); fs.rmSync(aside, { force: true }) }
+  }
+  fs.rmSync(log, { force: true })
+}
 function putBackMoved (dir) {
+  undoKilledBuild(dir)
+  const { added, running } = swapOf(dir)
+  if (running) return
   const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
   if (fs.existsSync(meta)) {
@@ -535,11 +566,9 @@ function putBackMoved (dir) {
   const busy = fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now
     const pid = Number(f.match(/^\.incoming\.(\d+)$/)?.[1])
     if (!pid || pid === process.pid) return false
-    try { process.kill(pid, 0); return true } catch (e) { return e.code !== 'ESRCH' }
+    return isAlive(pid)
   })
   if (busy) return
-  let added = []
-  try { added = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')) } catch {}
   for (const f of all) { // what only the new one brought does not stay beside the old
     if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f)
     else if (added.some((rel) => path.join(dir, ...String(rel).split('/')) === f)) fs.rmSync(f, { force: true })
