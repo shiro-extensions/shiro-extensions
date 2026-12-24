@@ -830,3 +830,21 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('a first seed that cannot be had is asked for again soon, and a long check interval is no flood', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-retry-'))
+  let asked = 0
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'c'), seedDir: path.join(tmp, 's'), seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: 'https://seed.example.test/seed.json',
+    seedCheckHours: 720, seedRetryMs: 150, sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, log: () => {}, fetch: async (u) => { if (String(u).endsWith('.zst')) asked++; return new Response('', { status: 503 }) } })
+  await app.start()
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.ok(asked >= 2 && asked <= 6, `${asked} attempts in 0.7 s at one per 0.15 s`)
+  } finally {
+    await app.stop()
+  }
+  const then = asked
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  assert.equal(asked, then, 'a stopped server asks no more')
+  fs.rmSync(tmp, { recursive: true, force: true })
+})

@@ -315,8 +315,9 @@ export async function importSeed ({
     ...idx
   }
   await beforeSwap?.()
-  fs.rmSync(metaFile, { force: true }) // written last: without it the next start imports again
-  for (const rel of [...extracted, 'answers.idx.json', ...(workMenusIndexed ? ['work-menus.idx.json'] : [])]) {
+  // Without its index a seed is not opened: whatever stops this between two files, the next start imports again
+  for (const f of [metaFile, indexFile, path.join(dir, 'work-menus.idx.json')]) fs.rmSync(f, { force: true })
+  for (const rel of [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']) {
     const to = path.join(dir, ...rel.split('/'))
     fs.mkdirSync(path.dirname(to), { recursive: true })
     fs.renameSync(nextFile(rel), to)

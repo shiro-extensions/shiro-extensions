@@ -150,7 +150,8 @@ export function createLocalIndexServer (opts = {}) {
   const prebuildLimit = Math.max(1, Math.min(100, Number(opts.prebuildLimit ?? process.env.PREBUILD_LIMIT ?? 25) || 25))
   const refreshMinutes = Math.max(0, Number(opts.refreshMinutes ?? process.env.REFRESH_MINUTES ?? 15) || 0)
   const deltaMaxBytes = Math.max(1, Number(opts.deltaMaxBytes ?? 8 * 1024 * 1024))
-  const seedCheckHours = Math.max(0, Number(opts.seedCheckHours ?? process.env.SEED_CHECK_HOURS ?? 24) || 0)
+  const seedCheckHours = Math.min(500, Math.max(0, Number(opts.seedCheckHours ?? process.env.SEED_CHECK_HOURS ?? 24) || 0)) // a timer holds 596 hours at most
+  const seedRetryMs = opts.seedRetryMs ?? 10 * 60_000
   const catchupEnabled = (opts.catchupEnabled ?? process.env.CATCHUP_ENABLED ?? '1') !== '0'
   const catchupMaxDays = Math.max(1, Math.min(90, Number(opts.catchupMaxDays ?? process.env.CATCHUP_MAX_DAYS ?? 30) || 30))
   const recheckWindowHours = Math.max(0, Math.min(168, Number(opts.recheckWindowHours ?? process.env.RECHECK_WINDOW_HOURS ?? 48) || 48))
@@ -205,7 +206,9 @@ export function createLocalIndexServer (opts = {}) {
   const queue = []
   let queueRunning = false
   let prebuildTimer = null
+  let stopped = false
   let seedTimer = null
+  let seedSoon = null
   const stats = {
     startedAt: new Date().toISOString(),
     cachedFiles: 0,
@@ -309,6 +312,11 @@ export function createLocalIndexServer (opts = {}) {
       stats.lastError = `seed import: ${String(err?.message || err)}`
       log(stats.lastError)
       if (!seedStore.ready) seedStore.reload()
+      if (!seedStore.ready && !stopped) { // nothing to serve from: not only tomorrow
+        clearTimeout(seedSoon)
+        seedSoon = setTimeout(refreshSeed, seedRetryMs)
+        seedSoon.unref()
+      }
       return false
     } finally {
       seedImporting = false
@@ -989,7 +997,8 @@ export function createLocalIndexServer (opts = {}) {
       if (seedUrl && !seedStore.ready && !seedImporting) {
         refreshSeed()
       } else if (seedCheckHours > 0) {
-        setTimeout(refreshSeed, 60_000).unref()
+        seedSoon = setTimeout(refreshSeed, 60_000)
+        seedSoon.unref()
       }
       if (seedCheckHours > 0) {
         seedTimer = setInterval(refreshSeed, seedCheckHours * 3600_000)
@@ -1005,6 +1014,8 @@ export function createLocalIndexServer (opts = {}) {
     async stop () {
       if (prebuildTimer) clearInterval(prebuildTimer)
       if (seedTimer) clearInterval(seedTimer)
+      clearTimeout(seedSoon)
+      stopped = true
       seedStore.close()
       await new Promise((resolve) => server.close(resolve))
     }
