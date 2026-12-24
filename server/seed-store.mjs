@@ -418,8 +418,10 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
   const pageUrl = row?.pageUrl || (Number.isSafeInteger(row?.nyaa) && row.nyaa > 0 ? `https://nyaa.si/view/${row.nyaa}` : '')
   const host = String(row?.host || row?.site || (row?.nyaa ? 'nyaa' : 'seed'))
   const labels = Array.isArray(row?.labels) ? [...row.labels] : []
-  if (host === 'archive_org' && !labels.includes('Archive.org')) labels.push('Archive.org')
-  if (host === 'youtube' && !labels.includes('YouTube')) labels.push('YouTube')
+  if (!row?.possibleReason) { // a possible match says that first
+    if (host === 'archive_org' && !labels.includes('Archive.org')) labels.push('Archive.org')
+    if (host === 'youtube' && !labels.includes('YouTube')) labels.push('YouTube')
+  }
   const ladderSection = row?.ladderSection || null
   const ladderRole = row?.ladderRole || null
   const sectionLabel = row?.sectionLabel ?? (ladderSection ? (SEED_LADDER_SECTION_LABELS[ladderSection] || null) : null)
@@ -690,10 +692,11 @@ function isNzbOnlySeedRow (r) {
   return false
 }
     const isMultiEpWork = menu ? Number(menu.episodes || 1) > 1 : false
-    const isWrongSingleEpForEp1 = (r, { fromMenu = false } = {}) => {
+    const isWrongSingleEpForEp1 = (r, { fromMenu = false, fromAnswer = false } = {}) => {
       if (ep !== 1 || !r || r.isBatch === true) return false
       const explicitEp = Number.isFinite(Number(r.episodeNumber)) ? Number(r.episodeNumber) : null
       const parsedEp = explicitEp ?? extractSingleEpFromTitle(r.name || r.title || '')
+      if (fromAnswer && isMultiEpWork && parsedEp > Number(menu.episodes)) return false // "- 13" of a second season of 12: the build counted it on
       if (parsedEp != null && parsedEp > 1) return true
       if (!fromMenu && r.isBatch === false && isMultiEpWork) {
         return parsedEp !== 1
@@ -710,7 +713,7 @@ function isNzbOnlySeedRow (r) {
           // A batch of a part of the season ("01 ~ 12") says which episodes it holds
           if (Array.isArray(r.episodeRange) && (ep < r.episodeRange[0] || ep > r.episodeRange[1])) return false
           if (ep === 1) {
-            if (isWrongSingleEpForEp1(r, { fromMenu: true })) return false
+            if (bucketName !== 'possible' && isWrongSingleEpForEp1(r, { fromMenu: true })) return false
             return true
           }
           return r.isBatch !== false
@@ -785,7 +788,8 @@ function isNzbOnlySeedRow (r) {
 
     const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
       if (!raw || isBlockedAdultRow(raw)) return
-      if (!raw?.possibleReason && isWrongSingleEpForEp1(raw)) return // a possible match may count on from an earlier season
+      // Proved for episode 1, or only possibly it: the number may go on from an earlier season
+      if (!raw?.possibleReason && !raw?.receipt && isWrongSingleEpForEp1(raw, { fromAnswer: true })) return
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)

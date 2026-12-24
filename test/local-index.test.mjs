@@ -738,10 +738,11 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [], possible: [
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
       { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
+      JSON.stringify({ anilistId: 10, episode: 1, rows: [row('5', '[X] Delta - 13 [1080p].mkv', { isBatch: false, receipt: { pipeline: 'shiru' } }), row('6', '[Y] Delta - 13 [720p].mkv', { isBatch: false }), row('8', '[Z] Delta - 07 [720p].mkv', { isBatch: false })] }) + '\n' +
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
-      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
@@ -750,6 +751,8 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     const p = store.getRankPayload(7, 14)
     assert.deepEqual([p.sections.possible.map((r) => r.hash?.[0] || r.kind), p.sections.usenet.length], [['e', 'f'], 0])
     assert.ok(p.autoplay?.includes(HEX('b')), 'a possible match never plays by itself')
+    const counted = store.getRankPayload(10, 1).sections
+    assert.deepEqual([counted.recommended.map((r) => r.hash[0]).sort(), counted.possible.map((r) => r.hash[0])], [['5', '6'], ['7']], 'episode 1 as number 13 of a series, proved or counted on; a possible one from the menu')
     const only = store.getRankPayload(8, 1)
     assert.deepEqual([only.sections.possible.length, only.sections.recommended.length, only.autoplay], [2, 0, null], 'also one numbered on from an earlier season')
     assert.deepEqual([only.sections.possible[0].type, only.sections.possible[0].cardType, only.sections.possible[0].crown], ['alt', 'default', null], 'and wears no crown')
@@ -802,6 +805,7 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     assert.equal(await top(), 'a')
     remote = { buf: good.buf, sha256: '0'.repeat(64) }
     assert.equal(await app.refreshSeed(), false, 'not what the publisher says')
+    await assert.rejects(importSeed({ ...at, seedMetaUrl: '', force: true, fetchImpl: async () => new Response(good.buf, { headers: { 'content-length': String(good.buf.length + 100) } }) }), /broke off/)
     assert.equal(fs.existsSync(path.join(seedDir, '.incoming')), false, 'a failed import leaves nothing behind')
     assert.equal(await top(), 'a')
     remote = good

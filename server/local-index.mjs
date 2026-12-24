@@ -339,10 +339,17 @@ export function createLocalIndexServer (opts = {}) {
   // The cached files of each work. A write changes its folder, so only folders changed since the last look are read again
   const folders = new Map()
   function cachedFiles (dir, moment) {
-    const at = fs.statSync(dir).mtimeMs
-    if (folders.get(dir)?.at === at) return folders.get(dir).files
+    let at; let names
+    try {
+      at = fs.statSync(dir).mtimeMs
+      if (folders.get(dir)?.at === at) return folders.get(dir).files
+      names = fs.readdirSync(dir)
+    } catch { // gone meanwhile
+      folders.delete(dir)
+      return []
+    }
     const files = []
-    for (const f of fs.readdirSync(dir)) {
+    for (const f of names) {
       const ep = Number(/^(\d+)\.rank\.json\.gz$/.exec(f)?.[1])
       if (!Number.isSafeInteger(ep) || ep <= 0) continue
       const file = path.join(dir, f)
