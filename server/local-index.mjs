@@ -232,7 +232,7 @@ export function createLocalIndexServer (opts = {}) {
   const thinMs = opts.thinMs ?? 30 * 60_000
   const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
   const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
-  /** `thin`: also a seed answer of possible matches only, which a live lookup may better (where there are sources to ask). */
+  /** `thin`: also an answer of possible matches only, which a live lookup may better (where there are sources to ask). */
   async function readCached (id, ep, { thin = false } = {}) {
     const key = `${id}:${ep}`
     if (thinUntil.get(key) > nowFn()) thin = true // just asked, and nothing better was found
@@ -242,20 +242,26 @@ export function createLocalIndexServer (opts = {}) {
       return hit
     }
     const file = rankFilePath(id, ep)
+    let weak = null // an earlier lookup that found nothing sure: a seed with more goes before it, and after a while it is asked again
     if (fs.existsSync(file)) {
       try {
         const gz = fs.readFileSync(file)
         const json = zlib.gunzipSync(gz).toString('utf8')
-        const entry = { json, gz, builtAt: fs.statSync(file).mtime.toISOString(), cacheSource: 'hit' }
-        mem.set(key, entry)
-        if (mem.size > 500) mem.delete(mem.keys().next().value)
-        stats.diskHits++
-        return entry
+        const at = fs.statSync(file).mtime
+        const entry = { json, gz, builtAt: at.toISOString(), cacheSource: 'hit' }
+        const payload = JSON.parse(json)
+        if (holdsMore(payload)) {
+          mem.set(key, entry)
+          if (mem.size > 500) mem.delete(mem.keys().next().value)
+          stats.diskHits++
+          return entry
+        }
+        weak = { entry, some: payload?.sections?.possible?.length > 0, young: nowFn() - at < thinMs }
       } catch {}
     }
     if (seedStore.ready) {
       const rawPayload = seedStore.getRankPayload(id, ep, { trackers: effectiveTrackers() })
-      if (rawPayload && (thin || !hasSources || holdsMore(rawPayload))) {
+      if (rawPayload && (holdsMore(rawPayload) || ((thin || !hasSources) && !(weak?.some && weak.young)))) {
         let formatted = rawPayload
         if (typeof ext.formatSeedPayload === 'function') {
           try {
@@ -276,6 +282,10 @@ export function createLocalIndexServer (opts = {}) {
         stats.seedHits++
         return entry
       }
+    }
+    if (weak && (thin || !hasSources || weak.young)) {
+      stats.diskHits++
+      return weak.entry
     }
     stats.misses++
     return null
@@ -306,7 +316,8 @@ export function createLocalIndexServer (opts = {}) {
     fs.writeFileSync(tmp, gz)
     fs.renameSync(tmp, file)
     const entry = { json, gz, builtAt: wrapped.builtAt }
-    mem.set(`${id}:${ep}`, entry)
+    if (holdsMore(payload)) mem.set(`${id}:${ep}`, entry)
+    else mem.delete(`${id}:${ep}`) // read with the seed beside it
     if (mem.size > 500) mem.delete(mem.keys().next().value)
     stats.builtCount++
     writeLatestSnapshot(id, ep, wrapped)
@@ -456,10 +467,14 @@ export function createLocalIndexServer (opts = {}) {
       if (!payload || !payload.sections) return null
       if (!holdsMore(payload)) { // the seed's possible matches and what was found now
         const known = await keepThin(id, ep)
-        const old = known ? JSON.parse(known.json).sections.possible : []
-        if (known && !payload.sections.possible?.length) return known
+        const had = known ? JSON.parse(known.json) : null
+        if (had && (holdsMore(had) || !payload.sections.possible?.length)) {
+          try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch {} // (where it is a file: just looked at)
+          return known
+        }
+        const old = had?.sections?.possible || []
         const has = new Set(old.map((r) => r.key || r.hash))
-        payload.sections.possible = [...old, ...payload.sections.possible.filter((r) => !has.has(r.key || r.hash))]
+        payload.sections.possible = [...old, ...(payload.sections.possible || []).filter((r) => !has.has(r.key || r.hash))]
       }
       const saved = writeCached(id, ep, payload)
       stats.cachedFiles = countDiskFiles()
@@ -863,8 +878,15 @@ export function createLocalIndexServer (opts = {}) {
         const root = path.join(dataDir, 'anilist')
         const items = []
         const moment = Math.floor(nowFn())
+        let turn = performance.now()
+        const letOthers = async () => { // thousands of folders are no reason for a viewer to wait
+          if (performance.now() - turn < 15) return
+          await new Promise((resolve) => setImmediate(resolve))
+          turn = performance.now()
+        }
         if (fs.existsSync(root)) {
-          for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+          for (const d of await fs.promises.readdir(root, { withFileTypes: true })) {
+            await letOthers()
             if (!d.isDirectory()) continue
             const id = Number(d.name)
             if (!Number.isSafeInteger(id) || id <= 0) continue
@@ -886,6 +908,7 @@ export function createLocalIndexServer (opts = {}) {
           if (it.at <= since) continue
           if ((lines.length >= limit || bytes >= deltaMaxBytes) && it.at > nextSince) { hasMore = true; break }
           nextSince = it.at // also when it cannot be read: passed over, never waited on
+          await letOthers()
           try {
             const raw = zlib.gunzipSync(fs.readFileSync(it.file), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
             const payload = JSON.parse(raw)
@@ -913,7 +936,7 @@ export function createLocalIndexServer (opts = {}) {
         if (wantsGz && bodyBuf.length > 512) {
           headers['content-encoding'] = 'gzip'
           res.writeHead(200, headers)
-          return res.end(zlib.gzipSync(bodyBuf))
+          return res.end(await new Promise((resolve, reject) => zlib.gzip(bodyBuf, (e, b) => e ? reject(e) : resolve(b))))
         }
         res.writeHead(200, headers)
         return res.end(bodyBuf)

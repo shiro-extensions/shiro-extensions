@@ -813,6 +813,10 @@ test('an import that was killed between two files leaves a whole seed', async ()
   const store = openSeedStore(dir)
   assert.equal(store.getRankPayload(1, 1)?.sections.recommended[0].hash[0], 'a')
   store.close()
+  // killed later, with the new ones in place: only the old ones are left to clear
+  for (const f of [answers, path.join(dir, 'answers.idx.json')]) fs.copyFileSync(f, `${f}.old`)
+  openSeedStore(dir).close()
+  assert.deepEqual([fs.existsSync(`${answers}.old`), fs.existsSync(answers)], [false, true])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -842,6 +846,49 @@ test('an episode with only possible matches is looked up live, and keeps them if
     await app.stop()
   }
   fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('what a live lookup found as possible hides no surer answer of a later seed, and is asked again after a while', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-weak-'))
+  const row = (c, more) => ({ btih: HEX(c), hash: HEX(c), kind: 'torrent', name: `[G] Show ${c} - 01`, seeders: 3, ...more })
+  const seed = async (dir, answer) => {
+    const answers = path.join(tmp, dir, 'live/serve/live/episode-answers.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], ...answer }) + '\n')
+    fs.writeFileSync(path.join(tmp, dir, 'seed-meta.json'), JSON.stringify({ sha256: dir, ...await buildAnswersIndex(answers, path.join(tmp, dir, 'answers.idx.json')) }))
+  }
+  await seed('s1', { possible: [row('a', { possibleReason: 'name_unconfirmed' })] })
+  await seed('s2', { rows: [row('c')] })
+  let clock = Date.now()
+  let asked = 0
+  let live = () => ({ possible: [row('b')] })
+  const make = (dir) => createLocalIndexServer({
+    host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'data'), seedDir: path.join(tmp, dir), seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, now: () => clock, log: () => {},
+    resolveMedia: async () => ({ id: 1, title: { romaji: 'Show' }, episodes: 1 })
+  })
+  const list = extension.list
+  extension.list = async () => { asked++; return { sections: { recommended: [], ...live() } } }
+  const apps = []
+  const start = async (dir) => { const app = make(dir); apps.push(app); return Object.assign(app, await app.start()) }
+  const ask = async ({ port }) => { const s = (await (await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json`)).json()).sections; return [s.recommended, s.possible].map((l) => (l || []).map((r) => (r.hash || r.btih)[0]).join('')) }
+  try {
+    const one = await start('s1')
+    assert.deepEqual([await ask(one), await ask(one), asked], [['', 'ab'], ['', 'ab'], 1])
+    const again = await start('s1') // also after a restart it stands for its half hour, and no longer
+    assert.deepEqual([await ask(again), asked], [['', 'ab'], 1])
+    const two = await start('s2')
+    assert.equal((await ask(two))[0], 'c', 'the seed has a sure one now')
+    clock += 3600_000
+    live = () => ({ recommended: [row('d')] })
+    assert.deepEqual([await ask(again), asked], [['d', ''], 2])
+    live = () => ({ possible: [row('b')] })
+    await again.buildEpisode(1, 1, { fresh: true })
+    assert.deepEqual([await ask(again), asked], [['d', ''], 3], 'a weaker answer replaces no sure one')
+  } finally {
+    extension.list = list
+    for (const app of apps) await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {

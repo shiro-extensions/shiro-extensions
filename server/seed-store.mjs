@@ -510,11 +510,15 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
 /**
  * Open an indexed seed directory for sub-millisecond `(anilistId, episode)` lookups.
  */
-/** An import that was killed while the files changed places: the old ones are complete beside the new, and come back. */
+/** An import that was killed while the files changed places: the old ones are complete beside the new, and come back. Killed after that, they go. */
 function putBackMoved (dir) {
   const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
-  if (fs.existsSync(meta) || !fs.existsSync(`${meta}.old`)) return
+  if (fs.existsSync(meta)) {
+    for (const f of all) try { fs.rmSync(`${f}.old`, { force: true }) } catch {} // open in another process: next time
+    return
+  }
+  if (!fs.existsSync(`${meta}.old`)) return
   const busy = fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now
     const pid = Number(f.match(/^\.incoming\.(\d+)$/)?.[1])
     if (!pid || pid === process.pid) return false
