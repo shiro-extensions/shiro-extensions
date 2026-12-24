@@ -150,7 +150,7 @@ export function createLocalIndexServer (opts = {}) {
   const prebuildLimit = Math.max(1, Math.min(100, Number(opts.prebuildLimit ?? process.env.PREBUILD_LIMIT ?? 25) || 25))
   const refreshMinutes = Math.max(0, Number(opts.refreshMinutes ?? process.env.REFRESH_MINUTES ?? 15) || 0)
   const deltaMaxBytes = Math.max(1, Number(opts.deltaMaxBytes ?? 8 * 1024 * 1024))
-  const seedCheckHours = Math.min(500, Math.max(0, Number(opts.seedCheckHours ?? process.env.SEED_CHECK_HOURS ?? 24) || 0)) // a timer holds 596 hours at most
+  const seedCheckHours = Math.min(500, Math.max(0, Number(opts.seedCheckHours ?? (process.env.SEED_CHECK_HOURS || 24)) || 0)) // a timer holds 596 hours at most
   const seedRetryMs = opts.seedRetryMs ?? 10 * 60_000
   const catchupEnabled = (opts.catchupEnabled ?? process.env.CATCHUP_ENABLED ?? '1') !== '0'
   const catchupMaxDays = Math.max(1, Math.min(90, Number(opts.catchupMaxDays ?? process.env.CATCHUP_MAX_DAYS ?? 30) || 30))
@@ -301,9 +301,9 @@ export function createLocalIndexServer (opts = {}) {
     try {
       // Windows cannot replace a file that is open; elsewhere the old seed answers until the new one is loaded
       const beforeSwap = process.platform === 'win32' ? () => seedStore.close() : null
-      const r = await importSeed({ seedUrl, seedMetaUrl, seedDir, fetchImpl, log, beforeSwap })
-      if (r.skipped && seedStore.ready) return false
-      seedStore.reload()
+      const r = await importSeed({ seedUrl, seedMetaUrl, seedDir, fetchImpl, log, beforeSwap, force: !seedStore.ready })
+      if (stopped || (r.skipped && seedStore.ready)) return false
+      if (!seedStore.reload()) throw new Error('the imported seed cannot be opened')
       mem.clear() // answers made from the old seed
       stats.seedEpisodes = seedStore.count
       log(`seed hot-loaded: ${seedStore.count} episodes ready for millisecond lookups`)
@@ -821,17 +821,13 @@ export function createLocalIndexServer (opts = {}) {
               const full = path.join(dirPath, f)
               let mtimeMs = 0
               try { mtimeMs = Math.floor(fs.statSync(full).mtimeMs) } catch { continue }
-              if (mtimeMs >= Math.floor(since)) items.push({ id, ep, mtimeMs, file: full })
+              if (mtimeMs >= Math.floor(since)) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file: full })
             }
           }
         }
-        items.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.id - b.id) || (a.ep - b.ep))
-        // Files of the same moment get cursors between it and the next one (a double holds 4096 steps of a millisecond here), so that a batch can
-        // end anywhere and the next one goes on behind it
-        for (let i = 0, k = 0; i < items.length; i++) {
-          k = i > 0 && items[i].mtimeMs === items[i - 1].mtimeMs ? k + 1 : 0
-          items[i].at = items[i].mtimeMs + Math.min(k, 4095) / 4096
-        }
+        // A file's cursor lies between its moment and the next one (a double holds 4096 steps of a millisecond here) and depends on nothing but
+        // the file: a batch can end within a moment, and what others do meanwhile moves nobody
+        items.sort((a, b) => (a.at - b.at) || (a.id - b.id) || (a.ep - b.ep))
         const lines = []
         let nextSince = since
         let hasMore = false

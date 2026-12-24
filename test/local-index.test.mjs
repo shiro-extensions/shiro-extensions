@@ -5,8 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { PassThrough } from 'node:stream'
 import { createLocalIndexServer } from '../server/local-index.mjs'
-import { importSeed, openSeedStore, buildAnswersIndex, buildWorkMenusIndex } from '../server/seed-store.mjs'
+import { importSeed, extractTarStream, openSeedStore, buildAnswersIndex, buildWorkMenusIndex } from '../server/seed-store.mjs'
 import extension from '../sources/release-index.js'
 
 const HEX = (c) => c.repeat(40)
@@ -736,10 +737,11 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.mkdirSync(path.dirname(answers), { recursive: true })
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [], possible: [
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
-      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' })] }) + '\n')
+      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' })] }) + '\n' +
+      JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
-      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n')
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
@@ -753,6 +755,8 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     assert.deepEqual([only.sections.possible[0].type, only.sections.possible[0].cardType, only.sections.possible[0].crown], ['alt', 'default', null], 'and wears no crown')
     const shown = await extension.formatSeedPayload(only, { media: { id: 8, episodes: 1 }, episode: 1 })
     assert.equal(shown.sections.possible[0].labels.some((l) => l.text === 'Best'), false)
+    const proved = store.getRankPayload(9, 2).sections
+    assert.deepEqual([proved.possible.length, proved.recommended.map((r) => r.hash[0])], [0, ['9']], 'unsure for the work, proved for this episode')
     store.close()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -805,6 +809,27 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
   }
 })
 
+test('an archive that breaks off is an error, also while the disk is slower than the download', { timeout: 20000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-tar-'))
+  const tar = makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data: Buffer.alloc(20_000_000, 120) }])
+  try {
+    const broken = new PassThrough({ highWaterMark: 64_000_000 })
+    broken.write(tar.subarray(0, 8_000_000)) // more than a write stream takes at once
+    const waiting = extractTarStream(broken, path.join(tmp, 'a'))
+    setImmediate(() => broken.destroy(new Error('network reset')))
+    await assert.rejects(waiting, /network reset|broke off/)
+    const short = new PassThrough({ highWaterMark: 64_000_000 })
+    short.end(tar.subarray(0, 8_000_000))
+    await assert.rejects(extractTarStream(short, path.join(tmp, 'b')), /middle of a file/)
+    const whole = new PassThrough({ highWaterMark: 64_000_000 })
+    whole.end(tar)
+    assert.deepEqual(await extractTarStream(whole, path.join(tmp, 'c')), ['live/serve/live/episode-answers.jsonl'])
+    assert.equal(fs.statSync(path.join(tmp, 'c/live/serve/live/episode-answers.jsonl')).size, 20_000_000)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
 test('the delta for phones comes in bounded batches and loses nothing between them', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-delta-'))
   const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, deltaMaxBytes: 3000, log: () => {} })
@@ -830,6 +855,19 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     assert.deepEqual(got, Array.from({ length: 29 }, (_, i) => i + 2))
     const few = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=1700000008000&limit=2`)).text()).trim().split('\n')
     assert.equal(few.length, 3, 'the limit holds within one moment')
+    // One of the first batch is written again before the second: the others of that moment still come
+    const first = few.map((l) => JSON.parse(l))
+    const seen = first.slice(0, 2).map((l) => l.ep)
+    const later = new Date(1_700_000_014_000)
+    fs.utimesSync(path.join(tmp, 'anilist/5', `${seen[0]}.rank.json.gz`), later, later)
+    for (let at = first[2].nextSince, more = true; more;) {
+      const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${at}&limit=2`)).text()).trim().split('\n').map((l) => JSON.parse(l))
+      const done = lines.pop()
+      seen.push(...lines.map((l) => l.ep))
+      at = done.nextSince
+      more = done.hasMore
+    }
+    assert.deepEqual([...new Set(seen)].sort((a, b) => a - b), Array.from({ length: 27 }, (_, i) => i + 4))
     assert.ok(asked > 1)
   } finally {
     await app.stop()

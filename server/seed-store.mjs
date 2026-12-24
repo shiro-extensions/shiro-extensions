@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { once } from 'node:events'
 import { Readable } from 'node:stream'
 
 export const DEFAULT_SEED_URL = 'https://pixeldrain.com/api/filesystem/qkW71xWE/seed.tar.zst'
@@ -29,7 +30,7 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
   let nextLongName = null
   let nextPaxPath = null
   const extracted = []
-  stream.once('error', () => currentFile?.ws?.destroy())
+  stream.once('close', () => { if (!stream.readableEnded) currentFile?.ws?.destroy(stream.errored || new Error('the download broke off')) })
 
   const normalizeRel = (p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
 
@@ -37,15 +38,17 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
     const dest = path.join(outDir, ...rel.split('/'))
     fs.mkdirSync(path.dirname(dest), { recursive: true })
     const tmp = `${dest}.tmp.${process.pid}`
-    return { rel, dest, tmp, ws: fs.createWriteStream(tmp) }
+    const ws = fs.createWriteStream(tmp)
+    ws.on('error', () => {}) // told by `ws.errored` and to whoever waits
+    return { rel, dest, tmp, ws }
   }
 
   const closeTarget = async (target) => {
     if (!target) return
-    await new Promise((resolve, reject) => {
-      target.ws.on('error', reject)
-      target.ws.end(resolve)
-    })
+    if (target.ws.destroyed) throw target.ws.errored || new Error(`cannot write ${target.rel}`)
+    const finished = once(target.ws, 'finish') // rejects on an error
+    target.ws.end()
+    await finished
     fs.renameSync(target.tmp, target.dest)
     extracted.push(target.rel)
   }
@@ -60,9 +63,8 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
         buf = buf.subarray(take)
         remaining -= take
         if (currentFile?.kind === 'file') {
-          if (!currentFile.ws.write(slice)) {
-            await new Promise((r) => currentFile.ws.once('drain', r))
-          }
+          if (currentFile.ws.destroyed) throw currentFile.ws.errored || new Error(`cannot write ${currentFile.rel}`)
+          if (!currentFile.ws.write(slice)) await once(currentFile.ws, 'drain') // rejects on an error, also when the download breaks off
         } else if (currentFile?.kind === 'meta') {
           currentFile.chunks.push(Buffer.from(slice))
         }
@@ -133,6 +135,10 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
       remaining = size
       pad = (512 - (size % 512)) % 512
     }
+  }
+  if (remaining > 0) {
+    currentFile?.ws?.destroy()
+    throw new Error('the archive ends in the middle of a file')
   }
 
   return extracted
@@ -774,7 +780,10 @@ function isNzbOnlySeedRow (r) {
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
-      if (existing) {
+      if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && normalizedRaw.receipt) { // proved for this episode
+        bucketLists.possible.splice(bucketLists.possible.indexOf(existing), 1)
+        byKey.delete(k)
+      } else if (existing) {
         // Hydrate delivery/metadata fields without clobbering baked ladder bucket/order/crown/seeders!
         if (!existing.file && normalizedRaw.file) existing.file = normalizedRaw.file
         if (!existing.webSeedUrl && normalizedRaw.webSeedUrl) existing.webSeedUrl = normalizedRaw.webSeedUrl
@@ -833,7 +842,7 @@ function isNzbOnlySeedRow (r) {
     const recommendedRaw = mapBucket(bucketLists.recommended)
     const foreign = mapBucket(bucketLists.foreign)
     // A possible match wears no crown and leads nothing
-    const possible = mapBucket(bucketLists.possible).map((r) => ({ ...r, type: 'alt', cardType: 'default', crown: null, seadexBest: false }))
+    const possible = mapBucket(bucketLists.possible).map((r) => ({ ...r, type: 'alt', cardType: 'default', crown: null, seadexBest: false, possibleMatch: true, rejectReason: r.possibleReason || r.rejectReason || null }))
     const unseeded = mapBucket(bucketLists.unseeded)
     const usenet = mapBucket(bucketLists.usenet)
     const external = mapBucket(bucketLists.external)
