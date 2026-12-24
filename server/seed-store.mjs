@@ -27,6 +27,7 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
   let currentFile = null
   let remaining = 0
   let pad = 0
+  let ended = false
   let nextLongName = null
   let nextPaxPath = null
   const extracted = []
@@ -101,7 +102,7 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
       for (let i = 0; i < 512; i++) {
         if (header[i] !== 0) { allZero = false; break }
       }
-      if (allZero) continue
+      if (allZero) { ended = true; continue }
 
       const typeByte = header[156]
       const type = typeByte === 0 ? '0' : String.fromCharCode(typeByte)
@@ -140,6 +141,7 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
     currentFile?.ws?.destroy()
     throw new Error('the archive ends in the middle of a file')
   }
+  if (!ended) throw new Error('the archive has no end') // broken off between two files
 
   return extracted
 }
@@ -310,6 +312,8 @@ async function importSeedFiles ({
   nodeStream.on('error', (e) => zstd.destroy(e))
   const extracted = await extractTarStream(nodeStream.pipe(zstd), next, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
   const sha256 = hash.digest('hex')
+  const size = res.headers?.get?.('content-encoding') ? 0 : Number(res.headers?.get?.('content-length'))
+  if (size > 0 && size !== bytes) throw new Error(`Seed download broke off: ${bytes} of ${size} bytes`)
 
   if (remoteMeta?.sha256 && remoteMeta.sha256 !== sha256) {
     throw new Error(`Seed SHA-256 mismatch: expected ${remoteMeta.sha256}, got ${sha256}`)
