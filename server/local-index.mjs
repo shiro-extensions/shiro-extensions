@@ -232,6 +232,13 @@ export function createLocalIndexServer (opts = {}) {
   const thinMs = opts.thinMs ?? 30 * 60_000
   const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
   const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
+  /** Possible matches lead no list, also not the one of all sections together. */
+  function possibleLast (payload) {
+    const { possible, raw } = payload?.sections || {}
+    if (!possible?.length || !Array.isArray(raw)) return payload
+    const last = new Set(possible.map((r) => r.key || r.hash))
+    return { ...payload, sections: { ...payload.sections, raw: [...raw.filter((r) => !last.has(r.key || r.hash)), ...possible] } }
+  }
   /** `thin`: also an answer of possible matches only, which a live lookup may better (where there are sources to ask). */
   async function readCached (id, ep, { thin = false } = {}) {
     const key = `${id}:${ep}`
@@ -277,10 +284,7 @@ export function createLocalIndexServer (opts = {}) {
           const has = new Set(own.map((r) => r.key || r.hash))
           formatted = { ...formatted, sections: { ...formatted.sections, possible: [...own, ...weak.possible.filter((r) => !has.has(r.key || r.hash))] } }
         }
-        if (formatted.sections?.possible?.length && Array.isArray(formatted.sections.raw)) { // possible matches lead no list, also not the one of all
-          const last = new Set(formatted.sections.possible.map((r) => r.key || r.hash))
-          formatted = { ...formatted, sections: { ...formatted.sections, raw: [...formatted.sections.raw.filter((r) => !last.has(r.key || r.hash)), ...formatted.sections.possible] } }
-        }
+        formatted = possibleLast(formatted)
         const wrapped = { ...formatted, anilistId: id, episode: ep, builtAt: formatted.seededAt || new Date().toISOString() }
         const json = JSON.stringify(wrapped)
         const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
@@ -312,6 +316,7 @@ export function createLocalIndexServer (opts = {}) {
   }
 
   function writeCached (id, ep, payload) {
+    payload = possibleLast(payload)
     const wrapped = {
       ...payload,
       anilistId: id,

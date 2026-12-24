@@ -17,6 +17,7 @@ const HEX40 = /^[0-9a-f]{40}$/i
 const ANSWERS_REL = 'live/serve/live/episode-answers.jsonl'
 const BONUSES_REL = 'bonuses.json'
 const WORK_MENUS_REL = 'work-menus.jsonl'
+const ADDED_REL = '.swap-added.json' // while an import swaps files: those the old seed did not have
 
 /**
  * Minimal pure-JS streaming POSIX/USTAR/GNU/PAX tar extractor.
@@ -356,8 +357,10 @@ async function importSeedFiles ({
   const files = [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']
   const moved = []
   const placed = []
+  // Written down first: which of them the old seed did not have, for the case that this process does not live to the end
+  fs.writeFileSync(path.join(dir, ADDED_REL), JSON.stringify(files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/'))))))
   try {
-    for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, ...files])) {
+    for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ...files])) {
       const to = path.join(dir, ...rel.split('/'))
       if (!fs.existsSync(to)) continue
       fs.renameSync(to, `${to}.old`)
@@ -379,9 +382,11 @@ async function importSeedFiles ({
       if (to === metaFile && !whole) break
       try { fs.renameSync(`${to}.old`, to) } catch (err) { whole = false; log(`not put back: ${path.basename(to)}: ${err.message}`) }
     }
+    if (whole) try { fs.rmSync(path.join(dir, ADDED_REL), { force: true }) } catch {}
     throw e
   }
   for (const to of moved) try { fs.rmSync(`${to}.old`, { force: true }) } catch {}
+  try { fs.rmSync(path.join(dir, ADDED_REL), { force: true }) } catch {}
   log(`ready: ${idx.episodesIndexed} episodes indexed (${idx.withRows} with rows) in ${meta.elapsedSec}s`)
   return { skipped: false, ...meta }
 }
@@ -523,7 +528,7 @@ function putBackMoved (dir) {
   const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
   if (fs.existsSync(meta)) {
-    for (const f of all) try { fs.rmSync(`${f}.old`, { force: true }) } catch {} // open in another process: next time. (A file the new seed has none of does not come back)
+    for (const f of [...all.map((f) => `${f}.old`), path.join(dir, ADDED_REL)]) try { fs.rmSync(f, { force: true }) } catch {} // open in another process: next time. (A file the new seed has none of does not come back)
     return
   }
   if (!fs.existsSync(`${meta}.old`)) return
@@ -533,9 +538,13 @@ function putBackMoved (dir) {
     try { process.kill(pid, 0); return true } catch (e) { return e.code !== 'ESRCH' }
   })
   if (busy) return
-  for (const f of all) {
+  let added = []
+  try { added = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')) } catch {}
+  for (const f of all) { // what only the new one brought does not stay beside the old
     if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f)
+    else if (added.some((rel) => path.join(dir, ...String(rel).split('/')) === f)) fs.rmSync(f, { force: true })
   }
+  fs.rmSync(path.join(dir, ADDED_REL), { force: true })
 }
 
 export function openSeedStore (seedDir) {

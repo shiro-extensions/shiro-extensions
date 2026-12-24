@@ -783,6 +783,8 @@ test('possible matches come last where all are listed together', async () => {
   // … and as the server gives them out, also with one that was found live
   const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(dir, 'data'), seedDir: dir, seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {} })
   assert.deepEqual(JSON.parse((await app.readCached(1, 1)).json).sections.raw.map((r) => r.hash[0]), ['b', 'a'])
+  const [p, u] = [{ key: 'p', hash: HEX('c') }, { key: 'u', hash: HEX('d') }]
+  assert.deepEqual(JSON.parse(app.writeCached(2, 1, { sections: { recommended: [], possible: [p], unseeded: [u], raw: [p, u] } }).json).sections.raw.map((r) => r.key), ['u', 'p'], 'a live answer too')
   fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 9 }] }) + '\n')
   await buildAnswersIndex(answers, path.join(dir, 'answers.idx.json'))
   const other = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(dir, 'data2'), seedDir: dir, seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {} })
@@ -853,6 +855,26 @@ test('an import that was killed between two files leaves a whole seed', async ()
   fs.writeFileSync(path.join(dir, 'bonuses.json.old'), '{}') // the new seed has none: the old one's do not come back
   openSeedStore(dir).close()
   assert.deepEqual([fs.existsSync(`${answers}.old`), fs.existsSync(answers), fs.readdirSync(dir).filter((f) => /^bonuses/.test(f))], [false, true, []])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('what only the new seed brought does not stay beside the old one', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-added-'))
+  const bring = (c, more = []) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([
+    { name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(c), name: `[${c}] Show - 01`, seeders: 3 }] }) + '\n' }, ...more])), { status: 200 }) })
+  await bring('a')
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'live', 'seed-meta.json'])
+  // Stopped where the new files stand and the meta file does not, with no more done to any file: as if killed there
+  const { writeFileSync, renameSync, rmSync } = fs
+  const dead = () => { throw new Error('killed') }
+  fs.writeFileSync = (f, ...more) => { if (!String(f).endsWith('seed-meta.json')) return writeFileSync(f, ...more); Object.assign(fs, { renameSync: dead, rmSync: dead }); dead() }
+  try { await assert.rejects(bring('b', [{ name: 'bonuses.json', data: JSON.stringify({ entries: { ost: { name: 'New' } } }) }])) } finally { Object.assign(fs, { writeFileSync, renameSync, rmSync }) }
+  for (const f of fs.readdirSync(dir)) if (f.startsWith('.incoming')) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
+  assert.deepEqual([fs.existsSync(path.join(dir, 'bonuses.json')), fs.existsSync(path.join(dir, 'seed-meta.json'))], [true, false], 'the state a kill leaves')
+  const store = openSeedStore(dir)
+  assert.equal(store.getRankPayload(1, 1).sections.recommended[0].hash[0], 'a')
+  store.close()
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'live', 'seed-meta.json'])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
