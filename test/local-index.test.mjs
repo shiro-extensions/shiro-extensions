@@ -737,7 +737,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.mkdirSync(path.dirname(answers), { recursive: true })
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [], possible: [
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
-      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' })] }) + '\n' +
+      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
@@ -751,7 +751,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     assert.deepEqual([p.sections.possible.map((r) => r.hash?.[0] || r.kind), p.sections.usenet.length], [['e', 'f'], 0])
     assert.ok(p.autoplay?.includes(HEX('b')), 'a possible match never plays by itself')
     const only = store.getRankPayload(8, 1)
-    assert.deepEqual([only.sections.possible.length, only.sections.recommended.length, only.autoplay], [1, 0, null])
+    assert.deepEqual([only.sections.possible.length, only.sections.recommended.length, only.autoplay], [2, 0, null], 'also one numbered on from an earlier season')
     assert.deepEqual([only.sections.possible[0].type, only.sections.possible[0].cardType, only.sections.possible[0].crown], ['alt', 'default', null], 'and wears no crown')
     const shown = await extension.formatSeedPayload(only, { media: { id: 8, episodes: 1 }, episode: 1 })
     assert.equal(shown.sections.possible[0].labels.some((l) => l.text === 'Best'), false)

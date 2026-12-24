@@ -785,7 +785,7 @@ function isNzbOnlySeedRow (r) {
 
     const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
       if (!raw || isBlockedAdultRow(raw)) return
-      if (isWrongSingleEpForEp1(raw)) return
+      if (!raw?.possibleReason && isWrongSingleEpForEp1(raw)) return // a possible match may count on from an earlier season
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
