@@ -738,7 +738,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [], possible: [
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
       { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
-      JSON.stringify({ anilistId: 10, episode: 1, rows: [row('5', '[X] Delta - 13 [1080p].mkv', { isBatch: false, receipt: { pipeline: 'shiru' } }), row('6', '[Y] Delta - 13 [720p].mkv', { isBatch: false }), row('8', '[Z] Delta - 07 [720p].mkv', { isBatch: false })] }) + '\n' +
+      JSON.stringify({ anilistId: 10, episode: 1, rows: [row('5', '[X] Delta - 13 [1080p].mkv', { isBatch: false, receipt: { pipeline: 'shiru' } }), row('6', '[Y] Delta - 13 [720p].mkv', { isBatch: false, episodeNumber: 1 }), row('8', '[Z] Delta - 07 [720p].mkv', { isBatch: false })] }) + '\n' +
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
@@ -793,11 +793,23 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     assert.equal(await top(), 'a')
     assert.equal(await app.refreshSeed(), false, 'the same seed is not downloaded again')
     assert.equal(downloads, 1)
+    const other = path.join(tmp, 'other')
+    remote = pack('c')
+    await importSeed({ ...at, seedDir: other, fetchImpl: mockFetch })
+    if (process.platform !== 'win32') { // an open file cannot be replaced there
+      fs.cpSync(other, seedDir, { recursive: true })
+      assert.equal(await app.refreshSeed(), true, 'rebuilt in the folder of a running index')
+      assert.equal(await top(), 'c')
+    }
+    remote = pack('a')
+    await importSeed({ ...at, seedDir: other, force: true, fetchImpl: mockFetch })
+    if (process.platform !== 'win32') { fs.cpSync(other, seedDir, { recursive: true }); await app.refreshSeed() }
+    downloads = 1
     const metaFile = path.join(seedDir, 'seed-meta.json')
     const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
     fs.writeFileSync(metaFile, JSON.stringify({ ...meta, sha256: 'built here', builtHere: true, generatedAt: '2026-12-24T00:00:00.000Z' }))
-    assert.equal(await app.refreshSeed(), false, 'a seed built here and not published yet is not replaced by an older one')
-    assert.equal(downloads, 1)
+    await app.refreshSeed()
+    assert.deepEqual([downloads, await top()], [1, 'a'], 'a seed built here and not published yet is not replaced by an older one')
     fs.writeFileSync(metaFile, JSON.stringify({ ...meta, generatedAt: '2999-01-01T00:00:00.000Z' }))
     const good = pack('b')
     remote = { buf: good.buf.subarray(0, good.buf.length - 9), sha256: good.sha256 }

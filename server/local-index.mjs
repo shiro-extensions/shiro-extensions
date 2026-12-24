@@ -302,7 +302,7 @@ export function createLocalIndexServer (opts = {}) {
       // Windows cannot replace a file that is open; elsewhere the old seed answers until the new one is loaded
       const beforeSwap = process.platform === 'win32' ? () => seedStore.close() : null
       const r = await importSeed({ seedUrl, seedMetaUrl, seedDir, fetchImpl, log, beforeSwap, force: !seedStore.ready })
-      if (stopped || (r.skipped && seedStore.ready)) return false
+      if (stopped || (r.skipped && seedStore.ready && (!r.sha256 || r.sha256 === seedStore.meta?.sha256))) return false // (else rebuilt in this very folder)
       if (!seedStore.reload()) throw new Error('the imported seed cannot be opened')
       mem.clear() // answers made from the old seed
       stats.seedEpisodes = seedStore.count

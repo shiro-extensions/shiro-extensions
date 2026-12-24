@@ -692,11 +692,10 @@ function isNzbOnlySeedRow (r) {
   return false
 }
     const isMultiEpWork = menu ? Number(menu.episodes || 1) > 1 : false
-    const isWrongSingleEpForEp1 = (r, { fromMenu = false, fromAnswer = false } = {}) => {
+    const isWrongSingleEpForEp1 = (r, { fromMenu = false } = {}) => {
       if (ep !== 1 || !r || r.isBatch === true) return false
       const explicitEp = Number.isFinite(Number(r.episodeNumber)) ? Number(r.episodeNumber) : null
       const parsedEp = explicitEp ?? extractSingleEpFromTitle(r.name || r.title || '')
-      if (fromAnswer && isMultiEpWork && parsedEp > Number(menu.episodes)) return false // "- 13" of a second season of 12: the build counted it on
       if (parsedEp != null && parsedEp > 1) return true
       if (!fromMenu && r.isBatch === false && isMultiEpWork) {
         return parsedEp !== 1
@@ -789,7 +788,7 @@ function isNzbOnlySeedRow (r) {
     const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
       if (!raw || isBlockedAdultRow(raw)) return
       // Proved for episode 1, or only possibly it: the number may go on from an earlier season
-      if (!raw?.possibleReason && !raw?.receipt && isWrongSingleEpForEp1(raw, { fromAnswer: true })) return
+      if (!raw?.possibleReason && !raw?.receipt && isWrongSingleEpForEp1(raw)) return
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
