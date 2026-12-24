@@ -1006,6 +1006,7 @@ export function createLocalIndexServer (opts = {}) {
         seedSoon = setTimeout(refreshSeed, 60_000)
         seedSoon.unref()
       }
+      if (seedCheckHours > 0 && seedUrl && !seedMetaUrl) log('SEED_META_URL is not set: a newer seed at SEED_URL cannot be told from ours and is not fetched')
       if (seedCheckHours > 0) {
         seedTimer = setInterval(refreshSeed, seedCheckHours * 3600_000)
         seedTimer.unref()
