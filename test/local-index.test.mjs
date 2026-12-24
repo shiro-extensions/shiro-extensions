@@ -750,6 +750,9 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     assert.ok(p.autoplay?.includes(HEX('b')), 'a possible match never plays by itself')
     const only = store.getRankPayload(8, 1)
     assert.deepEqual([only.sections.possible.length, only.sections.recommended.length, only.autoplay], [1, 0, null])
+    assert.deepEqual([only.sections.possible[0].type, only.sections.possible[0].cardType, only.sections.possible[0].crown], ['alt', 'default', null], 'and wears no crown')
+    const shown = await extension.formatSeedPayload(only, { media: { id: 8, episodes: 1 }, episode: 1 })
+    assert.equal(shown.sections.possible[0].labels.some((l) => l.text === 'Best'), false)
     store.close()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -789,6 +792,7 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     assert.equal(await top(), 'a')
     remote = { buf: good.buf, sha256: '0'.repeat(64) }
     assert.equal(await app.refreshSeed(), false, 'not what the publisher says')
+    assert.equal(fs.existsSync(path.join(seedDir, '.incoming')), false, 'a failed import leaves nothing behind')
     assert.equal(await top(), 'a')
     remote = good
     assert.equal(await app.refreshSeed(), true)
@@ -804,9 +808,9 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
 test('the delta for phones comes in bounded batches and loses nothing between them', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-delta-'))
   const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, deltaMaxBytes: 3000, log: () => {} })
-  for (let ep = 1; ep <= 9; ep++) {
-    app.writeCached(5, ep, { sections: { recommended: [{ title: 'x'.repeat(900) }] } })
-    const at = new Date(1_700_000_000_000 + Math.ceil(ep / 3) * 1000) // three at a time
+  for (let ep = 1; ep <= 30; ep++) {
+    app.writeCached(5, ep, ep === 1 ? { pad: 'x'.repeat(9000) } : { sections: { recommended: [{ title: 'x'.repeat(900) }] } }) // the first one is no list
+    const at = new Date(1_700_000_000_000 + (ep < 4 ? ep * 1000 : 9000)) // most at the same moment, as after a restore
     fs.utimesSync(path.join(tmp, 'anilist/5', `${ep}.rank.json.gz`), at, at)
   }
   const { port } = await app.start()
@@ -817,13 +821,15 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     for (let more = true; more; asked++) {
       const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${since}`)).text()).trim().split('\n').map((l) => JSON.parse(l))
       const done = lines.pop()
-      assert.ok(lines.length <= 6, 'a batch is bounded')
+      assert.ok(lines.length <= 4, `a batch is bounded: ${lines.length}`)
       got.push(...lines.map((l) => l.ep))
       since = done.nextSince
       more = done.hasMore
-      assert.ok(asked < 9)
+      assert.ok(asked < 30, 'it gets on')
     }
-    assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert.deepEqual(got, Array.from({ length: 29 }, (_, i) => i + 2))
+    const few = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=1700000008000&limit=2`)).text()).trim().split('\n')
+    assert.equal(few.length, 3, 'the limit holds within one moment')
     assert.ok(asked > 1)
   } finally {
     await app.stop()

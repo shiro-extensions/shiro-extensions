@@ -29,6 +29,7 @@ export async function extractTarStream (stream, outDir, wanted = new Set([ANSWER
   let nextLongName = null
   let nextPaxPath = null
   const extracted = []
+  stream.once('error', () => currentFile?.ws?.destroy())
 
   const normalizeRel = (p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
 
@@ -235,7 +236,16 @@ export async function buildWorkMenusIndex (workMenusPath, indexPath) {
 /**
  * Download, verify, extract, and index the sanitized seed snapshot into `seedDir`.
  */
-export async function importSeed ({
+/** Imports the seed at `seedUrl` into `seedDir`, unless that one is there already. A failed import leaves nothing behind. */
+export async function importSeed (opts = {}) {
+  try {
+    return await importSeedFiles(opts)
+  } finally {
+    fs.rmSync(path.join(path.resolve(opts.seedDir), '.incoming'), { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
+async function importSeedFiles ({
   seedUrl = DEFAULT_SEED_URL,
   seedMetaUrl = DEFAULT_SEED_META_URL,
   seedDir,
@@ -323,7 +333,6 @@ export async function importSeed ({
     fs.renameSync(nextFile(rel), to)
   }
   fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
-  fs.rmSync(next, { recursive: true, force: true })
   log(`ready: ${idx.episodesIndexed} episodes indexed (${idx.withRows} with rows) in ${meta.elapsedSec}s`)
   return { skipped: false, ...meta }
 }
@@ -823,7 +832,8 @@ function isNzbOnlySeedRow (r) {
 
     const recommendedRaw = mapBucket(bucketLists.recommended)
     const foreign = mapBucket(bucketLists.foreign)
-    const possible = mapBucket(bucketLists.possible)
+    // A possible match wears no crown and leads nothing
+    const possible = mapBucket(bucketLists.possible).map((r) => ({ ...r, type: 'alt', cardType: 'default', crown: null, seadexBest: false }))
     const unseeded = mapBucket(bucketLists.unseeded)
     const usenet = mapBucket(bucketLists.usenet)
     const external = mapBucket(bucketLists.external)

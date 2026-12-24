@@ -802,7 +802,7 @@ export function createLocalIndexServer (opts = {}) {
       // GET /sync/delta.ndjson?since=<epochMs>&limit=<n>
       if (req.method === 'GET' && parts.length === 2 && parts[0] === 'sync' && parts[1] === 'delta.ndjson') {
         const sinceRaw = Number(url.searchParams.get('since') || 0)
-        const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0
+        const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0
         const limitRaw = Number(url.searchParams.get('limit') || 250)
         const limit = Math.max(1, Math.min(500, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 250))
         const root = path.join(dataDir, 'anilist')
@@ -821,25 +821,31 @@ export function createLocalIndexServer (opts = {}) {
               const full = path.join(dirPath, f)
               let mtimeMs = 0
               try { mtimeMs = Math.floor(fs.statSync(full).mtimeMs) } catch { continue }
-              if (mtimeMs > since) items.push({ id, ep, mtimeMs, file: full })
+              if (mtimeMs >= Math.floor(since)) items.push({ id, ep, mtimeMs, file: full })
             }
           }
         }
         items.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.id - b.id) || (a.ep - b.ep))
+        // Files of the same moment get cursors between it and the next one (a double holds 4096 steps of a millisecond here), so that a batch can
+        // end anywhere and the next one goes on behind it
+        for (let i = 0, k = 0; i < items.length; i++) {
+          k = i > 0 && items[i].mtimeMs === items[i - 1].mtimeMs ? k + 1 : 0
+          items[i].at = items[i].mtimeMs + Math.min(k, 4095) / 4096
+        }
         const lines = []
         let nextSince = since
         let hasMore = false
         let bytes = 0
         for (const it of items) {
-          // A batch ends at its size, never between two files of the same moment: the next one asks for what is newer
-          if ((lines.length >= limit || bytes >= deltaMaxBytes) && it.mtimeMs > nextSince) { hasMore = true; break }
+          if (it.at <= since) continue
+          if ((lines.length >= limit || bytes >= deltaMaxBytes) && it.at > nextSince) { hasMore = true; break }
+          nextSince = it.at // also when it cannot be read: passed over, never waited on
           try {
             const raw = zlib.gunzipSync(fs.readFileSync(it.file), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
-            bytes += raw.length
             const payload = JSON.parse(raw)
             if (!payload || !payload.sections) continue
+            bytes += raw.length
             lines.push(JSON.stringify({ type: 'ep', id: it.id, ep: it.ep, mtimeMs: it.mtimeMs, payload }))
-            if (it.mtimeMs > nextSince) nextSince = it.mtimeMs
           } catch {}
         }
         lines.push(JSON.stringify({
