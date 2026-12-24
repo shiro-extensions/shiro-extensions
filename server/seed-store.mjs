@@ -565,6 +565,7 @@ export function openSeedStore (seedDir) {
 
   function load () {
     close()
+    meta = null
     try { putBackMoved(dir) } catch {}
     if (!fs.existsSync(indexFile) || !fs.existsSync(answersFile)) return false
     try {
