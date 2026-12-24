@@ -244,12 +244,14 @@ export async function buildWorkMenusIndex (workMenusPath, indexPath) {
 /**
  * Download, verify, extract, and index the sanitized seed snapshot into `seedDir`.
  */
+/** Where a process unpacks a seed: `pnpm run seed` beside a running server has its own. */
+const incomingDir = (seedDir) => path.join(path.resolve(seedDir), `.incoming.${process.pid}`)
 /** Imports the seed at `seedUrl` into `seedDir`, unless that one is there already. A failed import leaves nothing behind. */
 export async function importSeed (opts = {}) {
   try {
     return await importSeedFiles(opts)
   } finally {
-    fs.rmSync(path.join(path.resolve(opts.seedDir), '.incoming'), { recursive: true, force: true, maxRetries: 3 })
+    fs.rmSync(incomingDir(opts.seedDir), { recursive: true, force: true, maxRetries: 3 })
   }
 }
 
@@ -304,8 +306,11 @@ async function importSeedFiles ({
   })
 
   // Made and checked beside the seed in use: a download that breaks off or does not match leaves that one as it is
-  const next = path.join(dir, '.incoming')
-  fs.rmSync(next, { recursive: true, force: true })
+  const next = incomingDir(dir)
+  for (const f of fs.readdirSync(dir)) { // its own, and what one that was killed left
+    const old = path.join(dir, f)
+    if (old === next || (f.startsWith('.incoming') && Date.now() - fs.statSync(old).mtimeMs > 6 * 3600_000)) fs.rmSync(old, { recursive: true, force: true })
+  }
   fs.mkdirSync(next, { recursive: true })
   const nextFile = (rel) => path.join(next, ...rel.split('/'))
   const zstd = zlib.createZstdDecompress()

@@ -777,7 +777,7 @@ test('a download that is no archive is not read to its end', async () => {
   await assert.rejects(importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: tmp, log: () => {}, fetchImpl: async () => new Response(body, { status: 200 }) }))
   await new Promise((resolve) => setTimeout(resolve, 50))
   assert.equal(cancelled, true)
-  assert.equal(fs.existsSync(path.join(tmp, '.incoming')), false)
+  assert.equal(fs.readdirSync(tmp).some((f) => f.startsWith('.incoming')), false)
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
@@ -833,12 +833,12 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     remote = { buf: good.buf, sha256: '0'.repeat(64) }
     assert.equal(await app.refreshSeed(), false, 'not what the publisher says')
     await assert.rejects(importSeed({ ...at, seedMetaUrl: '', force: true, fetchImpl: async () => new Response(good.buf, { headers: { 'content-length': String(good.buf.length + 100) } }) }), /broke off/)
-    assert.equal(fs.existsSync(path.join(seedDir, '.incoming')), false, 'a failed import leaves nothing behind')
+    assert.equal(fs.readdirSync(seedDir).some((f) => f.startsWith('.incoming')), false, 'a failed import leaves nothing behind')
     assert.equal(await top(), 'a')
     remote = good
     assert.equal(await app.refreshSeed(), true)
     assert.equal(await top(), 'b')
-    assert.equal(fs.existsSync(path.join(seedDir, '.incoming')), false)
+    assert.equal(fs.readdirSync(seedDir).some((f) => f.startsWith('.incoming')), false)
     assert.equal(JSON.parse(fs.readFileSync(path.join(seedDir, 'seed-meta.json'), 'utf8')).sha256, good.sha256)
   } finally {
     await app.stop()
@@ -957,6 +957,21 @@ test('a server stopped while a seed comes in opens nothing again', async () => {
   fail(new Error('aborted'))
   await refresh
   assert.equal(await app.readCached(1, 2), null)
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('a server stopped before a good seed is there does not open it', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-late-'))
+  const buf = zlib.zstdCompressSync(makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX('a'), name: '[G] Show - 01', seeders: 3 }] }) + '\n' }]))
+  let give
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'c'), seedDir: path.join(tmp, 's'), seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '',
+    sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, log: () => {}, fetch: () => new Promise((resolve) => { give = () => resolve(new Response(buf, { status: 200 })) }) })
+  const refresh = app.refreshSeed()
+  for (let i = 0; i < 100 && !give; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+  await app.stop()
+  give()
+  assert.equal(await refresh, false)
+  assert.equal(await app.readCached(1, 1), null)
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
