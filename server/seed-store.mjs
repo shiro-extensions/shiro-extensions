@@ -280,6 +280,10 @@ async function importSeedFiles ({
       if (!remoteMeta?.sha256 || localMeta?.sha256 === remoteMeta.sha256) {
         return { skipped: true, alreadyUpToDate: true, ...localMeta }
       }
+      if (Date.parse(localMeta?.generatedAt) > Date.parse(remoteMeta.generatedAt)) { // built here and not published yet
+        log(`the seed in use is newer (${localMeta.generatedAt}) than the published one (${remoteMeta.generatedAt})`)
+        return { skipped: true, alreadyUpToDate: true, ...localMeta }
+      }
     } catch {}
   }
 

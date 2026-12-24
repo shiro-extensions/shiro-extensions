@@ -336,6 +336,23 @@ export function createLocalIndexServer (opts = {}) {
     if (recentEvents.length > 100) recentEvents.length = 100
   }
 
+  // The cached files of each work. A write changes its folder, so only folders changed since the last look are read again
+  const folders = new Map()
+  function cachedFiles (dir, moment) {
+    const at = fs.statSync(dir).mtimeMs
+    if (folders.get(dir)?.at === at) return folders.get(dir).files
+    const files = []
+    for (const f of fs.readdirSync(dir)) {
+      const ep = Number(/^(\d+)\.rank\.json\.gz$/.exec(f)?.[1])
+      if (!Number.isSafeInteger(ep) || ep <= 0) continue
+      const file = path.join(dir, f)
+      try { files.push({ ep, mtimeMs: Math.floor(fs.statSync(file).mtimeMs), file }) } catch {}
+    }
+    if (at < moment - 5000) folders.set(dir, { at, files }) // a folder that just changed may change again within the same tick of the disk's clock
+    else folders.delete(dir)
+    return files
+  }
+
   function countDiskFiles () {
     let n = 0
     const root = path.join(dataDir, 'anilist')
@@ -807,21 +824,15 @@ export function createLocalIndexServer (opts = {}) {
         const limit = Math.max(1, Math.min(500, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 250))
         const root = path.join(dataDir, 'anilist')
         const items = []
+        const moment = Math.floor(nowFn())
         if (fs.existsSync(root)) {
           for (const d of fs.readdirSync(root, { withFileTypes: true })) {
             if (!d.isDirectory()) continue
             const id = Number(d.name)
             if (!Number.isSafeInteger(id) || id <= 0) continue
-            const dirPath = path.join(root, d.name)
-            for (const f of fs.readdirSync(dirPath)) {
-              const m = /^(\d+)\.rank\.json\.gz$/.exec(f)
-              if (!m) continue
-              const ep = Number(m[1])
-              if (!Number.isSafeInteger(ep) || ep <= 0) continue
-              const full = path.join(dirPath, f)
-              let mtimeMs = 0
-              try { mtimeMs = Math.floor(fs.statSync(full).mtimeMs) } catch { continue }
-              if (mtimeMs >= Math.floor(since)) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file: full })
+            for (const { ep, mtimeMs, file } of cachedFiles(path.join(root, d.name), moment)) {
+              // This very millisecond may still get more files: it comes with the next request
+              if (mtimeMs >= Math.floor(since) && mtimeMs !== moment) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file })
             }
           }
         }

@@ -777,7 +777,7 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
   let remote = pack('a')
   let downloads = 0
   const mockFetch = async (url) => {
-    if (String(url).endsWith('/seed.json')) return new Response(JSON.stringify({ sha256: remote.sha256 }), { status: 200 })
+    if (String(url).endsWith('/seed.json')) return new Response(JSON.stringify({ sha256: remote.sha256, generatedAt: '2026-12-21T00:00:00.000Z' }), { status: 200 })
     if (String(url).endsWith('/seed.tar.zst')) { downloads++; return new Response(remote.buf, { status: 200 }) }
     throw new Error('Unexpected network call: ' + url)
   }
@@ -790,6 +790,12 @@ test('a newer seed replaces the one in use; one that breaks off or does not matc
     assert.equal(await top(), 'a')
     assert.equal(await app.refreshSeed(), false, 'the same seed is not downloaded again')
     assert.equal(downloads, 1)
+    const metaFile = path.join(seedDir, 'seed-meta.json')
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
+    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, sha256: 'built here', generatedAt: '2026-12-24T00:00:00.000Z' }))
+    assert.equal(await app.refreshSeed(), false, 'a seed built here and not published yet is not replaced by an older one')
+    assert.equal(downloads, 1)
+    fs.writeFileSync(metaFile, JSON.stringify(meta))
     const good = pack('b')
     remote = { buf: good.buf.subarray(0, good.buf.length - 9), sha256: good.sha256 }
     assert.equal(await app.refreshSeed(), false, 'broken off')
@@ -858,8 +864,8 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     // One of the first batch is written again before the second: the others of that moment still come
     const first = few.map((l) => JSON.parse(l))
     const seen = first.slice(0, 2).map((l) => l.ep)
-    const later = new Date(1_700_000_014_000)
-    fs.utimesSync(path.join(tmp, 'anilist/5', `${seen[0]}.rank.json.gz`), later, later)
+    app.writeCached(5, seen[0], { sections: { recommended: [{ title: 'newer' }] } })
+    await new Promise((resolve) => setTimeout(resolve, 5))
     for (let at = first[2].nextSince, more = true; more;) {
       const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${at}&limit=2`)).text()).trim().split('\n').map((l) => JSON.parse(l))
       const done = lines.pop()
@@ -869,6 +875,30 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     }
     assert.deepEqual([...new Set(seen)].sort((a, b) => a - b), Array.from({ length: 27 }, (_, i) => i + 4))
     assert.ok(asked > 1)
+  } finally {
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the delta leaves the current millisecond for the next request, and sees every later write', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-moment-'))
+  let clock = 1_700_000_009_000
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, now: () => clock, log: () => {} })
+  const put = (id, ms) => { app.writeCached(id, 1, { sections: {} }); fs.utimesSync(path.join(tmp, `anilist/${id}/1.rank.json.gz`), ms / 1000, ms / 1000); fs.utimesSync(path.join(tmp, `anilist/${id}`), ms / 1000, ms / 1000) }
+  put(100, clock)
+  const { port } = await app.start()
+  const ask = async (since) => { const l = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${since}`)).text()).trim().split('\n').map((x) => JSON.parse(x)); return [l.slice(0, -1).map((x) => x.id), l.at(-1).nextSince] }
+  try {
+    const [none, since] = await ask(0)
+    assert.deepEqual(none, [])
+    put(200, clock)
+    clock += 10_000
+    const [both, next] = await ask(since)
+    assert.deepEqual(both.sort(), [100, 200])
+    await ask(next)
+    put(100, clock - 1)
+    assert.deepEqual((await ask(next))[0], [100], 'a folder read before is read again after a write')
   } finally {
     await app.stop()
     fs.rmSync(tmp, { recursive: true, force: true })
