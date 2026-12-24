@@ -884,6 +884,16 @@ test('what a live lookup found as possible hides no surer answer of a later seed
     live = () => ({ possible: [row('b')] })
     await again.buildEpisode(1, 1, { fresh: true })
     assert.deepEqual([await ask(again), asked], [['d', ''], 3], 'a weaker answer replaces no sure one')
+    // A seed that no longer has the possible match: only what was found live stays
+    await seed('s3', {})
+    fs.rmSync(path.join(tmp, 'data'), { recursive: true })
+    const first = await start('s1')
+    assert.deepEqual(await ask(first), ['', 'ab'])
+    const third = await start('s3')
+    assert.deepEqual(await ask(third), ['', 'b'])
+    clock += 3600_000
+    live = () => ({ possible: [] })
+    assert.deepEqual([await ask(third), await ask(first)], [['', ''], ['', 'a']])
   } finally {
     extension.list = list
     for (const app of apps) await app.stop()

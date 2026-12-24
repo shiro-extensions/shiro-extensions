@@ -256,12 +256,13 @@ export function createLocalIndexServer (opts = {}) {
           stats.diskHits++
           return entry
         }
-        weak = { entry, some: payload?.sections?.possible?.length > 0, young: nowFn() - at < thinMs }
+        weak = { entry, possible: payload?.sections?.possible || [], young: nowFn() - at < thinMs }
       } catch {}
     }
     if (seedStore.ready) {
       const rawPayload = seedStore.getRankPayload(id, ep, { trackers: effectiveTrackers() })
-      if (rawPayload && (holdsMore(rawPayload) || ((thin || !hasSources) && !(weak?.some && weak.young)))) {
+      const sure = holdsMore(rawPayload)
+      if (rawPayload && (sure || thin || !hasSources || weak?.young)) {
         let formatted = rawPayload
         if (typeof ext.formatSeedPayload === 'function') {
           try {
@@ -271,11 +272,16 @@ export function createLocalIndexServer (opts = {}) {
             })
           } catch {}
         }
+        if (!sure && weak?.possible.length) { // beside what the live lookup found: a file with both would keep what a later seed no longer has
+          const own = formatted.sections.possible || []
+          const has = new Set(own.map((r) => r.key || r.hash))
+          formatted = { ...formatted, sections: { ...formatted.sections, possible: [...own, ...weak.possible.filter((r) => !has.has(r.key || r.hash))] } }
+        }
         const wrapped = { ...formatted, anilistId: id, episode: ep, builtAt: formatted.seededAt || new Date().toISOString() }
         const json = JSON.stringify(wrapped)
         const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
         const entry = { json, gz, builtAt: wrapped.builtAt, cacheSource: 'seed' }
-        if (!thin) { // else asked for again next time
+        if (sure || !(thin || weak)) { // else asked for again next time
           mem.set(key, entry)
           if (mem.size > 500) mem.delete(mem.keys().next().value)
         }
@@ -465,22 +471,14 @@ export function createLocalIndexServer (opts = {}) {
         onPartial: (list) => notify('partial', list)
       })
       if (!payload || !payload.sections) return null
-      if (!holdsMore(payload)) { // the seed's possible matches and what was found now
-        const known = await keepThin(id, ep)
-        const had = known ? JSON.parse(known.json) : null
-        if (had && (holdsMore(had) || !payload.sections.possible?.length)) {
-          try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch { // no file yet
-            if (!holdsMore(had)) writeCached(id, ep, had) // the sweeps go by its age
-          }
-          return known
-        }
-        const old = had?.sections?.possible || []
-        const has = new Set(old.map((r) => r.key || r.hash))
-        payload.sections.possible = [...old, ...(payload.sections.possible || []).filter((r) => !has.has(r.key || r.hash))]
+      const known = holdsMore(payload) ? null : await keepThin(id, ep)
+      if (known && holdsMore(JSON.parse(known.json))) { // a weaker answer replaces no sure one
+        try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch {} // (where it is a file: just looked at)
+        return known
       }
-      const saved = writeCached(id, ep, payload)
+      const saved = writeCached(id, ep, payload) // also when it is empty: the sweeps go by its age
       stats.cachedFiles = countDiskFiles()
-      return saved
+      return holdsMore(payload) ? saved : await keepThin(id, ep) ?? saved
     })().then(async (found) => found ?? await keepThin(id, ep), async (err) => {
       const known = await keepThin(id, ep)
       if (known) return known
