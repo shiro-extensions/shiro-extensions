@@ -824,7 +824,8 @@ test('an episode with only possible matches is looked up live, and keeps them if
   const idx = await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json'))
   fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...idx }))
   let asked = 0
-  const make = (sourcesUrl) => createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, sourcesUrl), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: sourcesUrl === 'off' ? 'off' : 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {},
+  let clock = 1_700_000_000_000
+  const make = (sourcesUrl) => createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, sourcesUrl), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: sourcesUrl === 'off' ? 'off' : 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, now: () => clock, log: () => {},
     fetch: async (u) => { if (/anilist/.test(String(u))) asked++; return new Response('{}', { status: 503 }) } })
   for (const [sources, live] of [['off', false], ['on', true]]) {
     asked = 0
@@ -832,6 +833,12 @@ test('an episode with only possible matches is looked up live, and keeps them if
     const { port } = await app.start()
     const res = await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json`)
     assert.deepEqual([res.status, (await res.json()).sections.possible.length, asked > 0], [200, 1, live], sources)
+    const before = asked
+    for (const more of ['', '?cachedOnly=1']) assert.equal((await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json${more}`)).status, 200)
+    assert.equal(asked, before, 'asked once, not for every visitor')
+    clock += 3600_000
+    await fetch(`http://127.0.0.1:${port}/anime/anilist/1/1.rank.json`)
+    assert.equal(asked > before, live, 'and again after a while')
     await app.stop()
   }
   fs.rmSync(tmp, { recursive: true, force: true })
@@ -1054,7 +1061,7 @@ test('a first seed that cannot be had is asked for again soon, and a long check 
   await app.start()
   try {
     await new Promise((resolve) => setTimeout(resolve, 700))
-    assert.ok(asked >= 2 && asked <= 6, `${asked} attempts in 0.7 s at one per 0.15 s`)
+    assert.ok(asked >= 2 && asked <= 4, `${asked} attempts in 0.7 s: after 0.15 s, 0.3 s, 0.6 s`)
   } finally {
     await app.stop()
   }

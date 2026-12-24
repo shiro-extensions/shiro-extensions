@@ -209,6 +209,7 @@ export function createLocalIndexServer (opts = {}) {
   let stopped = false
   let seedTimer = null
   let seedSoon = null
+  let seedFailures = 0
   const stats = {
     startedAt: new Date().toISOString(),
     cachedFiles: 0,
@@ -227,11 +228,14 @@ export function createLocalIndexServer (opts = {}) {
     return path.join(dataDir, 'anilist', String(id), `${ep}.rank.json.gz`)
   }
 
+  const thinUntil = new Map() // episode -> until when its possible matches stand without another lookup
+  const thinMs = opts.thinMs ?? 30 * 60_000
   const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
   const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
   /** `thin`: also a seed answer of possible matches only, which a live lookup may better (where there are sources to ask). */
   async function readCached (id, ep, { thin = false } = {}) {
     const key = `${id}:${ep}`
+    if (thinUntil.get(key) > nowFn()) thin = true // just asked, and nothing better was found
     const hit = mem.get(key)
     if (hit) {
       stats.memHits++
@@ -277,6 +281,16 @@ export function createLocalIndexServer (opts = {}) {
     return null
   }
 
+  /** The possible matches of the seed, which stand for a while: each request would else ask the sources again. */
+  async function keepThin (id, ep) {
+    const known = await readCached(id, ep, { thin: true })
+    if (known) {
+      if (thinUntil.size > 5000) thinUntil.clear()
+      thinUntil.set(`${id}:${ep}`, nowFn() + thinMs)
+    }
+    return known
+  }
+
   function writeCached (id, ep, payload) {
     const wrapped = {
       ...payload,
@@ -311,6 +325,7 @@ export function createLocalIndexServer (opts = {}) {
       if (!seedStore.reload()) throw new Error('the imported seed cannot be opened')
       mem.clear() // answers made from the old seed
       stats.seedEpisodes = seedStore.count
+      seedFailures = 0
       log(`seed hot-loaded: ${seedStore.count} episodes ready for millisecond lookups`)
       return true
     } catch (err) {
@@ -319,7 +334,7 @@ export function createLocalIndexServer (opts = {}) {
       if (!seedStore.ready && !stopped) seedStore.reload()
       if (!seedStore.ready && !stopped) { // nothing to serve from: not only tomorrow
         clearTimeout(seedSoon)
-        seedSoon = setTimeout(refreshSeed, seedRetryMs)
+        seedSoon = setTimeout(refreshSeed, Math.min(seedRetryMs * 2 ** seedFailures++, 24 * 3600_000)) // a broken archive is not fetched again and again
         seedSoon.unref()
       }
       return false
@@ -439,12 +454,18 @@ export function createLocalIndexServer (opts = {}) {
         onPartial: (list) => notify('partial', list)
       })
       if (!payload || !payload.sections) return null
-      if (!holdsMore(payload)) { const known = await readCached(id, ep, { thin: true }); if (known) return known }
+      if (!holdsMore(payload)) { // the seed's possible matches and what was found now
+        const known = await keepThin(id, ep)
+        const old = known ? JSON.parse(known.json).sections.possible : []
+        if (known && !payload.sections.possible?.length) return known
+        const has = new Set(old.map((r) => r.key || r.hash))
+        payload.sections.possible = [...old, ...payload.sections.possible.filter((r) => !has.has(r.key || r.hash))]
+      }
       const saved = writeCached(id, ep, payload)
       stats.cachedFiles = countDiskFiles()
       return saved
-    })().then(async (found) => found ?? await readCached(id, ep, { thin: true }), async (err) => {
-      const known = await readCached(id, ep, { thin: true })
+    })().then(async (found) => found ?? await keepThin(id, ep), async (err) => {
+      const known = await keepThin(id, ep)
       if (known) return known
       throw err
     }).finally(() => {
@@ -916,6 +937,11 @@ export function createLocalIndexServer (opts = {}) {
           const cached = await readCached(id, ep)
           if (cached) return sendCached(req, res, cached)
           if (url.searchParams.get('cachedOnly') === '1') {
+            const possible = await readCached(id, ep, { thin: true })
+            if (possible) { // shown at once; the next visit may have more
+              if (hasSources && !(thinUntil.get(`${id}:${ep}`) > nowFn())) enqueue(id, ep)
+              return sendCached(req, res, possible)
+            }
             return sendJson(req, res, 404, { error: 'cache miss', cachedOnly: true })
           }
           if (!hasSources) return sendJson(req, res, 404, { error: 'no cached file yet and no sources configured' })
