@@ -781,6 +781,25 @@ test('a download that is no archive is not read to its end', async () => {
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
+test('an import beside a server that has the seed open replaces it, and one that fails half way puts it back', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-beside-'))
+  const seedDir = path.join(tmp, 's')
+  const bring = (c) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([
+    { name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(c), name: `[${c}] Show - 01`, seeders: 3 }] }) + '\n' }])), { status: 200 }) })
+  const top = () => { const s = openSeedStore(seedDir); const h = s.getRankPayload(1, 1)?.sections.recommended[0]?.hash?.[0]; s.close(); return h }
+  await bring('a')
+  const running = openSeedStore(seedDir)
+  await bring('b')
+  assert.deepEqual([running.getRankPayload(1, 1).sections.recommended[0].hash[0], top()], ['a', 'b'])
+  running.close()
+  const rename = fs.renameSync
+  fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
+  try { await assert.rejects(bring('c'), /disk full/) } finally { fs.renameSync = rename }
+  assert.equal(top(), 'b')
+  assert.deepEqual(fs.readdirSync(seedDir).filter((f) => /\.old$|^\.incoming/.test(f)), [])
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-refresh-'))
   const seedDir = path.join(tmp, 'seed')

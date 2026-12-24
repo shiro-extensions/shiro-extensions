@@ -351,14 +351,29 @@ async function importSeedFiles ({
     ...idx
   }
   await beforeSwap?.()
-  // Without its index a seed is not opened: whatever stops this between two files, the next start imports again
-  for (const f of [metaFile, indexFile, path.join(dir, 'work-menus.idx.json'), path.join(dir, BONUSES_REL)]) fs.rmSync(f, { force: true })
-  for (const rel of [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']) {
-    const to = path.join(dir, ...rel.split('/'))
-    fs.mkdirSync(path.dirname(to), { recursive: true })
-    fs.renameSync(nextFile(rel), to)
+  // Without its index a seed is not opened: whatever stops this between two files, the next start imports again. The old files are only moved
+  // aside until the new ones stand, also where another process has them open (Windows replaces no open file)
+  const files = [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']
+  const moved = []
+  try {
+    for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, ...files])) {
+      const to = path.join(dir, ...rel.split('/'))
+      if (!fs.existsSync(to)) continue
+      fs.renameSync(to, `${to}.old`)
+      moved.push(to)
+    }
+    for (const rel of files) {
+      const to = path.join(dir, ...rel.split('/'))
+      fs.mkdirSync(path.dirname(to), { recursive: true })
+      fs.renameSync(nextFile(rel), to)
+    }
+    fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
+  } catch (e) {
+    for (const rel of files) fs.rmSync(path.join(dir, ...rel.split('/')), { force: true })
+    for (const to of moved.reverse()) fs.renameSync(`${to}.old`, to)
+    throw e
   }
-  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
+  for (const to of moved) try { fs.rmSync(`${to}.old`, { force: true }) } catch {}
   log(`ready: ${idx.episodesIndexed} episodes indexed (${idx.withRows} with rows) in ${meta.elapsedSec}s`)
   return { skipped: false, ...meta }
 }
