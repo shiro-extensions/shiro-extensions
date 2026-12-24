@@ -355,6 +355,7 @@ async function importSeedFiles ({
   // aside until the new ones stand, also where another process has them open (Windows replaces no open file)
   const files = [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']
   const moved = []
+  const placed = []
   try {
     for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, ...files])) {
       const to = path.join(dir, ...rel.split('/'))
@@ -366,11 +367,14 @@ async function importSeedFiles ({
       const to = path.join(dir, ...rel.split('/'))
       fs.mkdirSync(path.dirname(to), { recursive: true })
       fs.renameSync(nextFile(rel), to)
+      placed.push(to)
     }
+    placed.push(metaFile)
     fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n')
   } catch (e) {
-    for (const rel of files) fs.rmSync(path.join(dir, ...rel.split('/')), { force: true })
-    for (const to of moved.reverse()) fs.renameSync(`${to}.old`, to)
+    // What could not be moved is still the old one: only new files go, and one that fails keeps no other from coming back
+    for (const to of placed) try { fs.rmSync(to, { force: true }) } catch {}
+    for (const to of moved.reverse()) try { fs.renameSync(`${to}.old`, to) } catch (err) { log(`not put back: ${path.basename(to)}: ${err.message}`) }
     throw e
   }
   for (const to of moved) try { fs.rmSync(`${to}.old`, { force: true }) } catch {}
@@ -515,7 +519,7 @@ function putBackMoved (dir) {
   const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
   if (fs.existsSync(meta)) {
-    for (const f of all) try { fs.rmSync(`${f}.old`, { force: true }) } catch {} // open in another process: next time
+    for (const f of all) try { if (fs.existsSync(f)) fs.rmSync(`${f}.old`, { force: true }); else if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f) } catch {} // open in another process: next time
     return
   }
   if (!fs.existsSync(`${meta}.old`)) return

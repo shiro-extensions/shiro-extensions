@@ -793,6 +793,19 @@ test('an import beside a server that has the seed open replaces it, and one that
   assert.deepEqual([running.getRankPayload(1, 1).sections.recommended[0].hash[0], top()], ['a', 'b'])
   running.close()
   const rename = fs.renameSync
+  // Whichever file cannot be moved, aside or into its place, and whichever cannot be moved back at first: nothing of the old seed is lost
+  for (let k = 1, done = false; !done; k++) {
+    for (const back of [false, true]) {
+      let n = 0
+      fs.renameSync = (from, to) => { if (++n === k || (back && n === k + 1)) throw new Error('EPERM'); return rename(from, to) }
+      try { await bring('c'); done = true } catch (e) { assert.match(e.message, /EPERM/) } finally { fs.renameSync = rename }
+      if (done) break
+      assert.equal(top(), 'b', `rename ${k}`)
+      await bring('b')
+    }
+    assert.ok(k < 20)
+  }
+  await bring('b')
   fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
   try { await assert.rejects(bring('c'), /disk full/) } finally { fs.renameSync = rename }
   assert.equal(top(), 'b')
