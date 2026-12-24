@@ -742,7 +742,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
-      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
