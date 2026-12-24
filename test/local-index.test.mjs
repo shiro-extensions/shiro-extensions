@@ -869,7 +869,7 @@ test('the delta for phones comes in bounded batches and loses nothing between th
     const first = few.map((l) => JSON.parse(l))
     const seen = first.slice(0, 2).map((l) => l.ep)
     app.writeCached(5, seen[0], { sections: { recommended: [{ title: 'newer' }] } })
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    await new Promise((resolve) => setTimeout(resolve, 80))
     for (let at = first[2].nextSince, more = true; more;) {
       const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${at}&limit=2`)).text()).trim().split('\n').map((l) => JSON.parse(l))
       const done = lines.pop()
@@ -885,23 +885,23 @@ test('the delta for phones comes in bounded batches and loses nothing between th
   }
 })
 
-test('the delta leaves the current millisecond for the next request, and sees every later write', async () => {
+test('the delta leaves the last moments for the next request, and sees every later write', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-moment-'))
   let clock = 1_700_000_009_000
   const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, now: () => clock, log: () => {} })
   const put = (id, ms) => { app.writeCached(id, 1, { sections: {} }); fs.utimesSync(path.join(tmp, `anilist/${id}/1.rank.json.gz`), ms / 1000, ms / 1000); fs.utimesSync(path.join(tmp, `anilist/${id}`), ms / 1000, ms / 1000) }
-  put(100, clock)
+  put(100, clock - 3)
   const { port } = await app.start()
   const ask = async (since) => { const l = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${since}`)).text()).trim().split('\n').map((x) => JSON.parse(x)); return [l.slice(0, -1).map((x) => x.id), l.at(-1).nextSince] }
   try {
     const [none, since] = await ask(0)
     assert.deepEqual(none, [])
-    put(200, clock)
+    put(5, clock - 3)
     clock += 10_000
     const [both, next] = await ask(since)
-    assert.deepEqual(both.sort(), [100, 200])
+    assert.deepEqual(both.sort(), [100, 5])
     await ask(next)
-    put(100, clock - 1)
+    put(100, clock - 100)
     assert.deepEqual((await ask(next))[0], [100], 'a folder read before is read again after a write')
   } finally {
     await app.stop()

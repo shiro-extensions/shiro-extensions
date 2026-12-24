@@ -831,8 +831,8 @@ export function createLocalIndexServer (opts = {}) {
             const id = Number(d.name)
             if (!Number.isSafeInteger(id) || id <= 0) continue
             for (const { ep, mtimeMs, file } of cachedFiles(path.join(root, d.name), moment)) {
-              // This very millisecond may still get more files: it comes with the next request
-              if (mtimeMs >= Math.floor(since) && mtimeMs !== moment) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file })
+              // The last moments may still get more files (a disk's clock lags a little): they come with the next request
+              if (mtimeMs >= Math.floor(since) && !(mtimeMs > moment - 50 && mtimeMs <= moment)) items.push({ id, ep, mtimeMs, at: mtimeMs + (id * 31 + ep) % 4096 / 4096, file })
             }
           }
         }
