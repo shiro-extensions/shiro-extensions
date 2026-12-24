@@ -469,7 +469,9 @@ export function createLocalIndexServer (opts = {}) {
         const known = await keepThin(id, ep)
         const had = known ? JSON.parse(known.json) : null
         if (had && (holdsMore(had) || !payload.sections.possible?.length)) {
-          try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch {} // (where it is a file: just looked at)
+          try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch { // no file yet
+            if (!holdsMore(had)) writeCached(id, ep, had) // the sweeps go by its age
+          }
           return known
         }
         const old = had?.sections?.possible || []
@@ -607,6 +609,8 @@ export function createLocalIndexServer (opts = {}) {
           shouldBuild = true
         }
 
+        if (thinUntil.get(`${item.id}:${item.ep}`) > nowFn()) shouldBuild = false // just asked, and nothing better was found
+
         if (shouldBuild) {
           try {
             const res = await buildEpisode(item.id, item.ep, { media: item.media, fresh: true })
@@ -690,6 +694,7 @@ export function createLocalIndexServer (opts = {}) {
     for (const t of targets.values()) {
       try {
         // Skip episodes already freshly cached on disk so restarts don't block the event loop unnecessarily.
+        if (thinUntil.get(`${t.id}:${t.ep}`) > nowFn()) continue
         const file = rankFilePath(t.id, t.ep)
         const minRefreshMs = Math.max(15, refreshMinutes || 15) * 60_000
         if (fs.existsSync(file)) {

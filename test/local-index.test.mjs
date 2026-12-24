@@ -891,6 +891,36 @@ test('what a live lookup found as possible hides no surer answer of a later seed
   }
 })
 
+test('the sweeps ask no more often for an episode with only possible matches than for others', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-sweep-'))
+  const answers = path.join(tmp, 's/live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 3, possibleReason: 'name_unconfirmed' }] }) + '\n')
+  fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json')) }))
+  let clock = Date.now()
+  let asked = 0
+  const list = extension.list
+  extension.list = async () => { asked++; return { sections: { recommended: [], possible: [] } } }
+  const media = { id: 1, title: { romaji: 'Show' }, episodes: 12, nextAiringEpisode: { episode: 2 } }
+  const app = createLocalIndexServer({
+    host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'data'), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, prebuildAiring: true, catchupEnabled: true, yieldMs: 0, now: () => clock, log: () => {},
+    resolveMedia: async () => media,
+    fetch: async (u, o) => new Response(JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, airingSchedules: /airingSchedules/.test(String(o?.body)) ? [{ episode: 1, airingAt: Math.floor(clock / 1000) - 3600, media }] : [], media: [media] } } }), { status: 200 })
+  })
+  try {
+    const seen = []
+    for (let i = 0; i < 5; i++, clock += 15 * 60_000) { await app.catchupSweep(); seen.push(asked) }
+    assert.deepEqual(seen, [1, 1, 1, 1, 1])
+    asked = 0
+    await app.prebuildSweep()
+    assert.equal(asked, 0, 'just asked')
+    assert.equal(JSON.parse((await app.readCached(1, 1, { thin: true })).json).sections.possible.length, 1, 'and they are still shown')
+  } finally {
+    extension.list = list
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-refresh-'))
   const seedDir = path.join(tmp, 'seed')
