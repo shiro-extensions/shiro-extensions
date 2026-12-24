@@ -780,6 +780,15 @@ test('possible matches come last where all are listed together', async () => {
   const s = store.getRankPayload(1, 1).sections
   assert.deepEqual([s.possible.length, s.unseeded.length, s.raw.map((r) => r.hash[0])], [1, 1, ['b', 'a']])
   store.close()
+  // … and as the server gives them out, also with one that was found live
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(dir, 'data'), seedDir: dir, seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {} })
+  assert.deepEqual(JSON.parse((await app.readCached(1, 1)).json).sections.raw.map((r) => r.hash[0]), ['b', 'a'])
+  fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [], possible: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Other - 01', seeders: 9 }] }) + '\n')
+  await buildAnswersIndex(answers, path.join(dir, 'answers.idx.json'))
+  const other = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(dir, 'data2'), seedDir: dir, seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, log: () => {} })
+  other.writeCached(1, 1, { sections: { possible: [{ hash: HEX('c'), key: 'c', title: 'found live' }], raw: [] } })
+  const both = JSON.parse((await other.readCached(1, 1)).json).sections
+  assert.deepEqual([both.possible, both.raw].map((l) => l.map((r) => (r.hash || r.btih)[0])), [['a', 'c'], ['a', 'c']])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -841,8 +850,9 @@ test('an import that was killed between two files leaves a whole seed', async ()
   store.close()
   // killed later, with the new ones in place: only the old ones are left to clear
   for (const f of [answers, path.join(dir, 'answers.idx.json')]) fs.copyFileSync(f, `${f}.old`)
+  fs.writeFileSync(path.join(dir, 'bonuses.json.old'), '{}') // the new seed has none: the old one's do not come back
   openSeedStore(dir).close()
-  assert.deepEqual([fs.existsSync(`${answers}.old`), fs.existsSync(answers)], [false, true])
+  assert.deepEqual([fs.existsSync(`${answers}.old`), fs.existsSync(answers), fs.readdirSync(dir).filter((f) => /^bonuses/.test(f))], [false, true, []])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

@@ -374,7 +374,11 @@ async function importSeedFiles ({
   } catch (e) {
     // What could not be moved is still the old one: only new files go, and one that fails keeps no other from coming back
     for (const to of placed) try { fs.rmSync(to, { force: true }) } catch {}
-    for (const to of moved.reverse()) try { fs.renameSync(`${to}.old`, to) } catch (err) { log(`not put back: ${path.basename(to)}: ${err.message}`) }
+    let whole = true
+    for (const to of moved.reverse()) { // the meta file last, and only with all the others: without it the next start puts back the rest
+      if (to === metaFile && !whole) break
+      try { fs.renameSync(`${to}.old`, to) } catch (err) { whole = false; log(`not put back: ${path.basename(to)}: ${err.message}`) }
+    }
     throw e
   }
   for (const to of moved) try { fs.rmSync(`${to}.old`, { force: true }) } catch {}
@@ -519,7 +523,7 @@ function putBackMoved (dir) {
   const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
   if (fs.existsSync(meta)) {
-    for (const f of all) try { if (fs.existsSync(f)) fs.rmSync(`${f}.old`, { force: true }); else if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f) } catch {} // open in another process: next time
+    for (const f of all) try { fs.rmSync(`${f}.old`, { force: true }) } catch {} // open in another process: next time. (A file the new seed has none of does not come back)
     return
   }
   if (!fs.existsSync(`${meta}.old`)) return
