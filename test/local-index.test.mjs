@@ -944,6 +944,35 @@ test('the sweeps ask no more often for an episode with only possible matches tha
   }
 })
 
+test('nor for one that only the seed has', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-sweep2-'))
+  const answers = path.join(tmp, 's/live/serve/live/episode-answers.jsonl')
+  fs.mkdirSync(path.dirname(answers), { recursive: true })
+  fs.writeFileSync(answers, JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX('a'), kind: 'torrent', name: '[G] Show - 01', seeders: 3 }] }) + '\n')
+  fs.writeFileSync(path.join(tmp, 's/seed-meta.json'), JSON.stringify({ sha256: 'x', ...await buildAnswersIndex(answers, path.join(tmp, 's/answers.idx.json')) }))
+  const list = extension.list
+  let asked = 0
+  extension.list = async () => { asked++; return { sections: { recommended: [], possible: [] } } }
+  const media = { id: 1, title: { romaji: 'Show' }, episodes: 12, nextAiringEpisode: { episode: 2 } }
+  try {
+    for (const [sweep, catchupEnabled] of [['catchupSweep', true], ['prebuildSweep', false]]) {
+      let clock = Date.now()
+      asked = 0
+      const app = createLocalIndexServer({
+        host: '127.0.0.1', port: 0, dataDir: path.join(tmp, sweep), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, prebuildAiring: true, catchupEnabled, yieldMs: 0, now: () => clock, log: () => {},
+        resolveMedia: async () => media,
+        fetch: async (u, o) => new Response(JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, airingSchedules: /airingSchedules/.test(String(o?.body)) ? [{ episode: 1, airingAt: Math.floor(clock / 1000) - 3600, media }] : [], media: [media] } } }), { status: 200 })
+      })
+      const seen = []
+      for (const minutes of [0, 10, 10, 20]) { clock += minutes * 60_000; await app[sweep](); seen.push(asked) }
+      assert.deepEqual(seen, [1, 1, 1, 2], sweep)
+    }
+  } finally {
+    extension.list = list
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-refresh-'))
   const seedDir = path.join(tmp, 'seed')
@@ -1115,6 +1144,24 @@ test('a folder that changed a moment ago is not remembered: the clock of a disk 
   put(2) // in the same tick: the folder looks as before
   assert.deepEqual((await ask()).sort(), [1, 2])
   await app.stop()
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('a newer seed is found by itself: soon after the start, and then again and again', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-daily-'))
+  let version = 'a'
+  const archive = () => zlib.zstdCompressSync(makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(version), name: `[${version}] Show - 01`, seeders: 3 }] }) + '\n' }]))
+  const fetchImpl = async (u) => /seed\.json/.test(String(u)) ? new Response(JSON.stringify({ sha256: crypto.createHash('sha256').update(archive()).digest('hex') })) : new Response(archive())
+  await importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: 'https://seed.example.test/seed.json', seedDir: path.join(tmp, 's'), fetchImpl, log: () => {} })
+  for (const [first, hours, next] of [[20, 24, 'b'], [3600_000, 0.05 / 3600, 'c']]) { // the first check, then the regular one
+    version = next
+    const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: path.join(tmp, 'd'), seedDir: path.join(tmp, 's'), seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: 'https://seed.example.test/seed.json', seedFirstCheckMs: first, seedCheckHours: hours, sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, fetch: fetchImpl, log: () => {} })
+    await app.start()
+    let got = null
+    for (let i = 0; i < 200 && got !== next; i++) { await new Promise((resolve) => setTimeout(resolve, 25)); const seen = await app.readCached(1, 1); got = seen && JSON.parse(seen.json).sections.recommended[0]?.hash?.[0] }
+    await app.stop()
+    assert.equal(got, next)
+  }
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 

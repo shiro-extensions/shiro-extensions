@@ -322,8 +322,7 @@ export function createLocalIndexServer (opts = {}) {
     fs.writeFileSync(tmp, gz)
     fs.renameSync(tmp, file)
     const entry = { json, gz, builtAt: wrapped.builtAt }
-    if (holdsMore(payload)) mem.set(`${id}:${ep}`, entry)
-    else mem.delete(`${id}:${ep}`) // read with the seed beside it
+    if (holdsMore(payload)) mem.set(`${id}:${ep}`, entry) // (else read with the seed beside it)
     if (mem.size > 500) mem.delete(mem.keys().next().value)
     stats.builtCount++
     writeLatestSnapshot(id, ep, wrapped)
@@ -1080,7 +1079,7 @@ export function createLocalIndexServer (opts = {}) {
       if (seedUrl && !seedStore.ready && !seedImporting) {
         refreshSeed()
       } else if (seedCheckHours > 0) {
-        seedSoon = setTimeout(refreshSeed, 60_000)
+        seedSoon = setTimeout(refreshSeed, opts.seedFirstCheckMs ?? 60_000)
         seedSoon.unref()
       }
       if (seedCheckHours > 0 && seedUrl && !seedMetaUrl) log('SEED_META_URL is not set: a newer seed at SEED_URL cannot be told from ours and is not fetched')
