@@ -310,7 +310,13 @@ async function importSeedFiles ({
   const nextFile = (rel) => path.join(next, ...rel.split('/'))
   const zstd = zlib.createZstdDecompress()
   nodeStream.on('error', (e) => zstd.destroy(e))
-  const extracted = await extractTarStream(nodeStream.pipe(zstd), next, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
+  let extracted
+  try {
+    extracted = await extractTarStream(nodeStream.pipe(zstd), next, new Set([ANSWERS_REL, BONUSES_REL, WORK_MENUS_REL]))
+  } finally { // what cannot be read is not downloaded to its end
+    nodeStream.destroy()
+    zstd.destroy()
+  }
   const sha256 = hash.digest('hex')
   const size = res.headers?.get?.('content-encoding') ? 0 : Number(res.headers?.get?.('content-length'))
   if (size > 0 && size !== bytes) throw new Error(`Seed download broke off: ${bytes} of ${size} bytes`)
@@ -790,6 +796,7 @@ function isNzbOnlySeedRow (r) {
       if (!raw || isBlockedAdultRow(raw)) return
       // Proved for episode 1, or only possibly it: the number may go on from an earlier season
       if (!raw?.possibleReason && !raw?.receipt && isWrongSingleEpForEp1(raw)) return
+      if (!raw?.receipt && ep === 1 && raw?.isBatch === false && Number(raw?.episodeNumber) > 1) return // which one it is was found
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
@@ -842,6 +849,7 @@ function isNzbOnlySeedRow (r) {
         seadexBest: r.seadexBest === true,
         kind,
         ladderSection: r.ladderSection || null,
+        ...(Number.isFinite(r.episodeNumber) ? { episodeNumber: r.episodeNumber } : {}),
         size: Number(r.size) > 0 ? Number(r.size) : null
       })
     }
@@ -855,7 +863,7 @@ function isNzbOnlySeedRow (r) {
     const recommendedRaw = mapBucket(bucketLists.recommended)
     const foreign = mapBucket(bucketLists.foreign)
     // A possible match wears no crown and leads nothing
-    const possible = mapBucket(bucketLists.possible).map((r) => ({ ...r, type: 'alt', cardType: 'default', crown: null, seadexBest: false, possibleMatch: true, rejectReason: r.possibleReason || r.rejectReason || null }))
+    const possible = mapBucket(bucketLists.possible).map((r) => ({ ...r, type: 'alt', cardType: 'default', crown: null, seadexBest: false, ladderSection: 'possible', ladderRole: null, sectionLabel: null, possibleMatch: true, rejectReason: r.possibleReason || r.rejectReason || null }))
     const unseeded = mapBucket(bucketLists.unseeded)
     const usenet = mapBucket(bucketLists.usenet)
     const external = mapBucket(bucketLists.external)

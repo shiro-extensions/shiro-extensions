@@ -737,12 +737,12 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     fs.mkdirSync(path.dirname(answers), { recursive: true })
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 14, rows: [], possible: [
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
-      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
+      { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 13, episode: 1, rows: [], possible: [row('8', '[X] Second - 24 [1080p].mkv', { isBatch: false, episodeNumber: 12, possibleReason: 'name_unconfirmed' }), row('0', '[X] Second [1080p]', { possibleReason: 'name_unconfirmed' })] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
       JSON.stringify({ anilistId: 10, episode: 1, rows: [row('5', '[X] Delta - 13 [1080p].mkv', { isBatch: false, receipt: { pipeline: 'shiru' } }), row('6', '[Y] Delta - 13 [720p].mkv', { isBatch: false, episodeNumber: 1 }), row('8', '[Z] Delta - 07 [720p].mkv', { isBatch: false })] }) + '\n' +
       JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
-      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 11, episodes: null, sections: { possible: [row('1', '[X] Long - 1100 [1080p].mkv', { isBatch: false, episodeNumber: 1100, possibleReason: 'name_unconfirmed' }), row('2', '[X] Long - 01 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
+      row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 11, episodes: null, sections: { possible: [row('1', '[X] Long - 1100 [1080p].mkv', { isBatch: false, episodeNumber: 1100, possibleReason: 'name_unconfirmed' }), row('2', '[X] Long - 01 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed', ladderRole: 'fansub_best', sectionLabel: 'Fansub' })] } }) + '\n' + JSON.stringify({ anilistId: 12, episodes: 12, sections: { possible: [row('8', '[X] Second - 24 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
@@ -759,12 +759,26 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     const shown = await extension.formatSeedPayload(only, { media: { id: 8, episodes: 1 }, episode: 1 })
     assert.equal(shown.sections.possible[0].labels.some((l) => l.text === 'Best'), false)
     assert.deepEqual([1, 2].map((ep) => store.getRankPayload(11, ep)?.sections.possible.length ?? 0), [1, 0], 'a menu without an episode count shows no later episode under the first')
+    assert.deepEqual(store.getRankPayload(13, 1).sections.possible.map((r) => r.hash[0]), ['0'], 'one found to be episode 12 is not offered for the first')
+    const plain = store.getRankPayload(11, 1).sections.possible[0]
+    assert.deepEqual([plain.ladderRole, plain.sectionLabel, plain.ladderSection], [null, null, 'possible'], 'and no label of a better section')
     const proved = store.getRankPayload(9, 2).sections
     assert.deepEqual([proved.possible.length, proved.recommended.map((r) => r.hash[0])], [0, ['9']], 'unsure for the work, proved for this episode')
     store.close()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('a download that is no archive is not read to its end', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-seed-page-'))
+  let cancelled = false
+  const body = new ReadableStream({ async pull (c) { await new Promise((resolve) => setTimeout(resolve, 5)); if (!cancelled) c.enqueue(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])) }, cancel () { cancelled = true } })
+  await assert.rejects(importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: tmp, log: () => {}, fetchImpl: async () => new Response(body, { status: 200 }) }))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(cancelled, true)
+  assert.equal(fs.existsSync(path.join(tmp, '.incoming')), false)
+  fs.rmSync(tmp, { recursive: true, force: true })
 })
 
 test('a newer seed replaces the one in use; one that breaks off or does not match leaves it', async () => {
