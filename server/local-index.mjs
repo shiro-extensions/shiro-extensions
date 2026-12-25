@@ -931,9 +931,11 @@ export function createLocalIndexServer (opts = {}) {
           await letOthers()
           try {
             const raw = zlib.gunzipSync(fs.readFileSync(it.file), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
-            const payload = JSON.parse(raw)
+            let payload = JSON.parse(raw)
             if (!payload || !payload.sections) continue
-            bytes += Buffer.byteLength(raw)
+            const known = holdsMore(payload) ? null : await readCached(it.id, it.ep, { thin: true }) // what the seed has beside it, as a reader gets it
+            if (known) payload = JSON.parse(known.json)
+            bytes += Buffer.byteLength(known?.json || raw)
             lines.push(JSON.stringify({ type: 'ep', id: it.id, ep: it.ep, mtimeMs: it.mtimeMs, payload }))
           } catch {}
         }

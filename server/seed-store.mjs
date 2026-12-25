@@ -252,7 +252,7 @@ export async function importSeed (opts = {}) {
   try {
     return await importSeedFiles(opts)
   } finally {
-    fs.rmSync(incomingDir(opts.seedDir), { recursive: true, force: true, maxRetries: 3 })
+    try { fs.rmSync(incomingDir(opts.seedDir), { recursive: true, force: true, maxRetries: 3 }) } catch {} // the next one clears it; what went wrong before matters more
   }
 }
 
@@ -364,11 +364,14 @@ async function importSeedFiles ({
   const placed = []
   // Written down first: which of them the old seed did not have, for the case that this process does not live to the end
   if (buildsNow(dir) || fs.existsSync(path.join(dir, '.swap.json'))) throw new Error('a dataset build is at work here, or was stopped half way')
-  const added = JSON.stringify({ pid: process.pid, added: files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/')))) })
-  try { fs.writeFileSync(path.join(dir, ADDED_REL), added, { flag: 'wx' }) } catch (e) {
-    if (e.code !== 'EEXIST') throw e
+  for (let i = 0; ; i++) {
     if (swapOf(dir).running) throw new Error('another import is putting its files in place')
-    fs.writeFileSync(path.join(dir, ADDED_REL), added)
+    putBackMoved(dir) // another one may have been killed at it while this one was downloading
+    if (isHalfSwapped(dir)) throw new Error('files of two seeds stand here, and could not be put back')
+    const added = files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/'))))
+    try { fs.writeFileSync(path.join(dir, ADDED_REL), JSON.stringify({ pid: process.pid, added }), { flag: 'wx' }); break } catch (e) {
+      if (e.code !== 'EEXIST' || i > 2) throw e
+    }
   }
   try {
     for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ...files])) {

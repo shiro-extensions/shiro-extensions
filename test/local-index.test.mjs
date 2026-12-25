@@ -922,6 +922,12 @@ test('an import after a killed one starts from the whole old seed, and two do no
   fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
   try { await assert.rejects(bring('c', '[c] Show - 01')) } finally { fs.renameSync = rename }
   assert.equal(top(), 'a')
+  // Killed while the next one was still downloading, which then stops half way itself
+  const kill = () => { for (const f of files) fs.renameSync(f, `${f}.old`); fs.writeFileSync(answers, line('b', '[b] Show - 01 with a much longer name')); fs.writeFileSync(path.join(dir, 'bonuses.json'), '{}'); fs.writeFileSync(path.join(dir, '.swap-added.json'), JSON.stringify({ pid: 4194300, added: ['bonuses.json'] })) }
+  const data = zlib.zstdCompressSync(makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data: line('c', '[c] Show - 01') }]))
+  fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
+  try { await assert.rejects(importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => { kill(); return new Response(data) } }), /disk full/) } finally { fs.renameSync = rename }
+  assert.deepEqual([top(), fs.existsSync(path.join(dir, 'bonuses.json'))], ['a', false])
   // Killed the same way long ago, its number another program's by now
   for (const f of files) fs.renameSync(f, `${f}.old`)
   fs.mkdirSync(path.join(dir, `.incoming.${process.ppid}`))
@@ -1007,6 +1013,12 @@ test('the app shows the possible matches at once, and the surer answer of a live
   try {
     const { port } = await app.start()
     const url = `http://127.0.0.1:${port}`
+    app.writeCached(1, 3, { sections: { recommended: [], possible: [] } })
+    app.writeCached(1, 2, { sections: { recommended: [], possible: [] } }) // a lookup that found nothing: phones get what a reader gets, the seed's possible ones
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const delta = (await (await fetch(`${url}/sync/delta.ndjson?since=0`)).text()).trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.type === 'ep')
+    assert.deepEqual(delta.map((l) => [l.ep, l.payload.sections.possible.length]).sort(), [[2, 1], [3, 0]])
+    for (const ep of [2, 3]) fs.rmSync(path.join(tmp, `d/anilist/1/${ep}.rank.json.gz`))
     const read = async (ep) => { const r = await fetch(`${url}/anime/anilist/1/${ep}.rank.json?cachedOnly=1`); await r.arrayBuffer(); return [r.status, r.headers.get('x-local-stale'), r.headers.get('cache-control')] }
     assert.deepEqual([await read(1), await read(1), asked], [[200, '1', 'no-store'], [200, '1', 'no-store'], 0], 'reading alone asks no site')
     client.settings = { indexUrl: url }
