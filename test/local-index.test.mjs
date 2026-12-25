@@ -1285,6 +1285,31 @@ test('the delta for phones comes in bounded batches and loses nothing between th
   }
 })
 
+test('files on one step of the delta come together, over the limit too', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-delta-'))
+  const app = createLocalIndexServer({ host: '127.0.0.1', port: 0, dataDir: tmp, seedDir: path.join(tmp, 'seed'), seedUrl: '', sourcesUrl: 'off', feedUrls: '', refreshMinutes: 0, log: () => {} })
+  const at = new Date(1_700_000_000_000)
+  for (const [id, ep] of [[1, 32], [2, 1], [3, 5]]) { // the first two share a step: 1 * 31 + 32 = 2 * 31 + 1
+    app.writeCached(id, ep, { sections: { recommended: [{ title: `${id}` }] } })
+    fs.utimesSync(path.join(tmp, 'anilist', String(id), `${ep}.rank.json.gz`), at, at)
+  }
+  const { port } = await app.start()
+  try {
+    const seen = []
+    for (let since = 0, more = true; more && seen.length < 5;) {
+      const lines = (await (await fetch(`http://127.0.0.1:${port}/sync/delta.ndjson?since=${since}&limit=1`)).text()).trim().split('\n').map((l) => JSON.parse(l))
+      seen.push(lines.filter((l) => l.type === 'ep').map((l) => `${l.id}:${l.ep}`))
+      const done = lines.at(-1)
+      since = done.nextSince
+      more = done.hasMore
+    }
+    assert.deepEqual(seen, [['1:32', '2:1'], ['3:5']])
+  } finally {
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('the delta leaves the last moments for the next request, and sees every later write', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-moment-'))
   let clock = 1_700_000_009_000
