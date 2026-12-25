@@ -740,7 +740,7 @@ test('a batch of a part of the season is offered only for its episodes, and an u
       row('e', '[X] Other Show - 14', { isBatch: false, possibleReason: 'name_unconfirmed' }),
       { btih: HEX('f'), kind: 'nzb', nzbUrl: 'https://feed.example/nzb/1', name: 'Other', possibleReason: 'name_unconfirmed' }] }) + '\n' + JSON.stringify({ anilistId: 13, episode: 1, rows: [], possible: [row('8', '[X] Second - 24 [1080p].mkv', { isBatch: false, episodeNumber: 12, possibleReason: 'name_unconfirmed' }), row('0', '[X] Second [1080p]', { possibleReason: 'name_unconfirmed' })] }) + '\n' + JSON.stringify({ anilistId: 8, episode: 1, rows: [], possible: [row('d', '[X] Show (Season 1)', { possibleReason: 'name_unconfirmed' }), row('4', '[X] Show - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] }) + '\n' +
       JSON.stringify({ anilistId: 10, episode: 1, rows: [row('5', '[X] Delta - 13 [1080p].mkv', { isBatch: false, receipt: { pipeline: 'shiru' } }), row('6', '[Y] Delta - 13 [720p].mkv', { isBatch: false, episodeNumber: 1 }), row('8', '[Z] Delta - 07 [720p].mkv', { isBatch: false })] }) + '\n' +
-      JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n')
+      JSON.stringify({ anilistId: 9, episode: 2, rows: [row('9', '[X] Gamma', { receipt: { pipeline: 'shiru' } })] }) + '\n' + JSON.stringify({ anilistId: 9, episode: 3, rows: [row('9', '[X] Gamma', { isBatch: false, episodeNumber: 3 })] }) + '\n')
     const menus = path.join(tmp, 'work-menus.jsonl')
     fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 26, sections: { recommended: [
       row('a', '[G] Show - 01 ~ 13', { episodeRange: [1, 13] }), row('b', '[G] Show - 14 ~ 26', { episodeRange: [14, 26] }), row('c', '[G] Show [BD]')] } }) + '\n' + JSON.stringify({ anilistId: 10, episodes: 12, sections: { possible: [row('3', '[X] Delta - 07 [1080p].mkv', { isBatch: false, episodeNumber: 7, possibleReason: 'name_unconfirmed' }), row('7', '[X] Delta - 14 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 11, episodes: null, sections: { possible: [row('1', '[X] Long - 1100 [1080p].mkv', { isBatch: false, episodeNumber: 1100, possibleReason: 'name_unconfirmed' }), row('2', '[X] Long - 01 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed', ladderRole: 'fansub_best', sectionLabel: 'Fansub' })] } }) + '\n' + JSON.stringify({ anilistId: 12, episodes: 12, sections: { possible: [row('8', '[X] Second - 24 [1080p].mkv', { isBatch: false, possibleReason: 'name_unconfirmed' })] } }) + '\n' + JSON.stringify({ anilistId: 9, episodes: 12, sections: { possible: [row('9', '[X] Gamma', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
@@ -765,6 +765,8 @@ test('a batch of a part of the season is offered only for its episodes, and an u
     assert.deepEqual([plain.ladderRole, plain.sectionLabel, plain.ladderSection], [null, null, 'possible'], 'and no label of a better section')
     const proved = store.getRankPayload(9, 2).sections
     assert.deepEqual([proved.possible.length, proved.recommended.map((r) => r.hash[0])], [0, ['9']], 'unsure for the work, proved for this episode')
+    const placed = store.getRankPayload(9, 3).sections
+    assert.deepEqual([placed.possible.length, placed.recommended.map((r) => r.hash[0])], [0, ['9']], 'or placed on it by its number')
     store.close()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
