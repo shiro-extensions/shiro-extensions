@@ -534,18 +534,20 @@ const isAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) {
 /** What an import wrote down before it swapped files, and whether another process is still at it. */
 function swapOf (dir) {
   let it = {}
-  try { it = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')) } catch {}
-  return { added: Array.isArray(it?.added) ? it.added : [], running: Number(it?.pid) > 0 && it.pid !== process.pid && isAlive(it.pid) }
+  let age = 0
+  try { it = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')); age = Date.now() - fs.statSync(path.join(dir, ADDED_REL)).mtimeMs } catch {}
+  return { added: Array.isArray(it?.added) ? it.added : [], running: age < 10 * 60_000 && Number(it?.pid) > 0 && it.pid !== process.pid && isAlive(it.pid) } // (a few renames: after that the number is another program's)
 }
 /** A dataset build (put-in-place.mjs of the release index) that was killed while its files changed places here: undone from what it wrote down. */
 function undoKilledBuild (dir) {
   const log = path.join(dir, '.swap.json')
   if (!fs.existsSync(log)) return
-  const builder = Number(fs.existsSync(path.join(dir, '.build.pid')) && fs.readFileSync(path.join(dir, '.build.pid'), 'utf8'))
+  const held = path.join(dir, '.build.pid') // a build renews it each minute
+  const builder = fs.existsSync(held) && Date.now() - fs.statSync(held).mtimeMs < 30 * 60_000 ? Number(fs.readFileSync(held, 'utf8')) : 0
   if (builder && isAlive(builder)) return
   const [list, begun] = fs.readFileSync(log, 'utf8').split('\n')
   const moves = begun ? JSON.parse(list) : []
-  if (!moves.every(([to]) => path.resolve(to).startsWith(dir + path.sep))) return // built under another path: its next run undoes it
+  if (!moves.every(([to]) => path.resolve(to).toLowerCase().startsWith((dir + path.sep).toLowerCase()))) return // built under another path: its next run undoes it
   for (const [to, aside] of moves.reverse()) {
     if (!aside) fs.rmSync(to, { force: true })
     else if (fs.existsSync(aside)) { fs.renameSync(aside, to); fs.rmSync(aside, { force: true }) }

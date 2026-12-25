@@ -912,7 +912,8 @@ test('an import after a killed one starts from the whole old seed, and two do no
   fs.writeFileSync(marker, JSON.stringify({ pid: process.ppid, added: [] }))
   await assert.rejects(bring('c', '[c] Show - 01'), /another import/)
   assert.deepEqual([top(), fs.existsSync(marker)], ['a', true])
-  fs.writeFileSync(marker, JSON.stringify({ pid: 4194300, added: [] }))
+  const long = new Date(Date.now() - 3600_000)
+  fs.utimesSync(marker, long, long) // the number of one killed an hour ago is another program's by now
   await bring('c', '[c] Show - 01')
   assert.deepEqual([top(), fs.existsSync(marker)], ['c', false])
   // A dataset build that was killed between two files is undone from what it wrote down
@@ -923,7 +924,7 @@ test('an import after a killed one starts from the whole old seed, and two do no
   fs.writeFileSync(path.join(dir, '.build.pid'), String(process.pid))
   top()
   assert.equal(fs.existsSync(path.join(dir, '.swap.json')), true, 'not while it runs')
-  fs.writeFileSync(path.join(dir, '.build.pid'), '4194300')
+  fs.utimesSync(path.join(dir, '.build.pid'), long, long)
   assert.equal(top(), 'c')
   assert.deepEqual(['.swap.json', 'bonuses.json'].map((f) => fs.existsSync(path.join(dir, f))), [false, false])
   fs.rmSync(dir, { recursive: true, force: true })
