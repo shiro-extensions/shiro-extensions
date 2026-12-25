@@ -230,6 +230,7 @@ export function createLocalIndexServer (opts = {}) {
 
   const thinUntil = new Map() // episode -> until when its possible matches stand without another lookup
   const thinMs = opts.thinMs ?? 30 * 60_000
+  const lookedAt = new Map() // episode only the seed has -> when a live lookup last found nothing better: there is no file whose age says so
   const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
   const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
   /** Possible matches lead no list, also not the one of all sections together. */
@@ -482,7 +483,11 @@ export function createLocalIndexServer (opts = {}) {
       if (!payload || !payload.sections) return null
       const known = holdsMore(payload) ? null : await keepThin(id, ep)
       if (known && holdsMore(JSON.parse(known.json))) { // a weaker answer replaces no sure one
-        try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch {} // (where it is a file: just looked at)
+        try { fs.utimesSync(rankFilePath(id, ep), new Date(), new Date()) } catch { // (where it is a file: just looked at)
+          lookedAt.delete(`${id}:${ep}`)
+          lookedAt.set(`${id}:${ep}`, nowFn())
+          if (lookedAt.size > 5000) lookedAt.delete(lookedAt.keys().next().value)
+        }
         return known
       }
       const saved = writeCached(id, ep, payload) // also when it is empty: the sweeps go by its age
@@ -602,8 +607,9 @@ export function createLocalIndexServer (opts = {}) {
       for (const item of scheduled) {
         catchupPending = Math.max(0, catchupPending - 1)
         const file = rankFilePath(item.id, item.ep)
-        const exists = fs.existsSync(file)
-        const ageMs = exists ? (nowFn() - fs.statSync(file).mtimeMs) : Infinity
+        const looked = fs.existsSync(file) ? fs.statSync(file).mtimeMs : lookedAt.get(`${item.id}:${item.ep}`)
+        const exists = looked !== undefined
+        const ageMs = exists ? nowFn() - looked : Infinity
         const isNewSinceCursor = item.airingAt > cursorSec
         const inRecheckWindow = item.airingAt >= recheckFromSec
 

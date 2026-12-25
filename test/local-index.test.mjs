@@ -873,6 +873,13 @@ test('what only the new seed brought does not stay beside the old one', async ()
   fs.writeFileSync = (f, ...more) => { if (!String(f).endsWith('seed-meta.json')) return writeFileSync(f, ...more); Object.assign(fs, { renameSync: dead, rmSync: dead }); dead() }
   try { await assert.rejects(bring('b', [{ name: 'bonuses.json', data: JSON.stringify({ entries: { ost: { name: 'New' } } }) }])) } finally { Object.assign(fs, { writeFileSync, renameSync, rmSync }) }
   for (const f of fs.readdirSync(dir)) if (f.startsWith('.incoming')) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
+  // The very first import, killed there: nothing half stands as a seed
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-first-'))
+  fs.cpSync(dir, fresh, { recursive: true, filter: (f) => !f.endsWith('.old') })
+  fs.writeFileSync(path.join(fresh, '.swap-added.json'), JSON.stringify({ pid: 4194300, added: ['live/serve/live/episode-answers.jsonl', 'bonuses.json', 'answers.idx.json'] }))
+  const none = openSeedStore(fresh)
+  assert.deepEqual([none.ready, fs.readdirSync(fresh).filter((f) => f !== 'live'), fs.existsSync(path.join(fresh, 'live/serve/live/episode-answers.jsonl'))], [false, [], false])
+  fs.rmSync(fresh, { recursive: true, force: true })
   assert.deepEqual([fs.existsSync(path.join(dir, 'bonuses.json')), fs.existsSync(path.join(dir, 'seed-meta.json'))], [true, false], 'the state a kill leaves')
   const store = openSeedStore(dir)
   assert.equal(store.getRankPayload(1, 1).sections.recommended[0].hash[0], 'a')
@@ -1076,15 +1083,16 @@ test('nor for one that only the seed has', async () => {
   try {
     for (const [sweep, catchupEnabled] of [['catchupSweep', true], ['prebuildSweep', false]]) {
       let clock = Date.now()
+      const aired = Math.floor(clock / 1000) - 3600
       asked = 0
       const app = createLocalIndexServer({
         host: '127.0.0.1', port: 0, dataDir: path.join(tmp, sweep), seedDir: path.join(tmp, 's'), seedUrl: '', sourcesUrl: 'https://sources.example.test/x.json', feedUrls: '', refreshMinutes: 0, prebuildAiring: true, catchupEnabled, yieldMs: 0, now: () => clock, log: () => {},
         resolveMedia: async () => media,
-        fetch: async (u, o) => new Response(JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, airingSchedules: /airingSchedules/.test(String(o?.body)) ? [{ episode: 1, airingAt: Math.floor(clock / 1000) - 3600, media }] : [], media: [media] } } }), { status: 200 })
+        fetch: async (u, o) => new Response(JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, airingSchedules: /airingSchedules/.test(String(o?.body)) ? [{ episode: 1, airingAt: aired, media }] : [], media: [media] } } }), { status: 200 })
       })
       const seen = []
-      for (const minutes of [0, 10, 10, 20]) { clock += minutes * 60_000; await app[sweep](); seen.push(asked) }
-      assert.deepEqual(seen, [1, 1, 1, 2], sweep)
+      for (const minutes of [0, 10, 10, 20, 330]) { clock += minutes * 60_000; await app[sweep](); seen.push(asked) }
+      assert.deepEqual(seen, catchupEnabled ? [1, 1, 1, 1, 2] : [1, 1, 1, 2, 3], `${sweep}: the catch-up looks again after six hours`)
     }
   } finally {
     extension.list = list

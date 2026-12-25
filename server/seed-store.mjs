@@ -562,7 +562,7 @@ function putBackMoved (dir) {
     for (const f of [...all.map((f) => `${f}.old`), path.join(dir, ADDED_REL)]) try { fs.rmSync(f, { force: true }) } catch {} // open in another process: next time. (A file the new seed has none of does not come back)
     return
   }
-  if (!fs.existsSync(`${meta}.old`)) return
+  if (!fs.existsSync(`${meta}.old`) && !fs.existsSync(path.join(dir, ADDED_REL))) return // (the very first import has no old ones: what it had placed goes)
   const busy = fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now
     const pid = Number(f.match(/^\.incoming\.(\d+)$/)?.[1])
     if (!pid || pid === process.pid) return false
