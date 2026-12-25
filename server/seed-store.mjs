@@ -543,12 +543,13 @@ function swapOf (dir) {
   try { it = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')); age = Date.now() - fs.statSync(path.join(dir, ADDED_REL)).mtimeMs } catch {}
   return { added: Array.isArray(it?.added) ? it.added : [], running: age < 10 * 60_000 && Number(it?.pid) > 0 && it.pid !== process.pid && isAlive(it.pid) } // (a few renames: after that the number is another program's)
 }
-/** Whether a dataset build (rebuild-seed.mjs of the release index) is at work here: it writes down its process and renews that each minute. */
+/** Whether a dataset build (rebuild-seed.mjs of the release index) is at work here: it writes down its process and renews that each minute. One outside this container has no process here, so what was renewed just now counts in any case. */
 function buildsNow (dir) {
   try {
     const held = path.join(dir, '.build.pid')
     const pid = Number(fs.readFileSync(held, 'utf8'))
-    return pid > 0 && Date.now() - fs.statSync(held).mtimeMs < 30 * 60_000 && isAlive(pid)
+    const age = Date.now() - fs.statSync(held).mtimeMs
+    return pid > 0 && (age < 3 * 60_000 || (age < 30 * 60_000 && isAlive(pid)))
   } catch { return false }
 }
 /** Windows replaces no file that is open, but lets it be moved aside. */
