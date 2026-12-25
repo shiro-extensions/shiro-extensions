@@ -861,6 +861,21 @@ test('an import that was killed between two files leaves a whole seed', async ()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('a published seed that answers nothing, or far less, is not taken over', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-empty-'))
+  const line = (ep) => JSON.stringify({ anilistId: 1, episode: ep, rows: [{ btih: HEX('a'), name: `[a] Show - ${ep}`, seeders: 3 }] }) + '\n'
+  const bring = (data) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([{ name: 'live/serve/live/episode-answers.jsonl', data }])), { status: 200 }) })
+  const many = (n) => Array.from({ length: n }, (_, i) => line(i + 1)).join('')
+  await bring(many(1000))
+  for (const data of ['', 'garbage\n', many(499)]) await assert.rejects(bring(data), /not taken over/)
+  const store = openSeedStore(dir)
+  assert.equal(store.getRankPayload(1, 900).sections.recommended.length, 1)
+  store.close()
+  assert.equal(fs.readdirSync(dir).some((f) => f.startsWith('.incoming') || f.endsWith('.old')), false)
+  assert.equal((await bring(many(600))).withRows, 600)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('what only the new seed brought does not stay beside the old one', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-added-'))
   const bring = (c, more = []) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([

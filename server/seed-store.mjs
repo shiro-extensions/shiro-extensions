@@ -337,6 +337,10 @@ async function importSeedFiles ({
 
   log(`extracted ${(bytes / (1024 * 1024)).toFixed(1)} MB (${sha256.slice(0, 12)}), indexing episodes ...`)
   const idx = await buildAnswersIndex(nextFile(ANSWERS_REL), path.join(next, 'answers.idx.json'))
+  // One that answers nothing, or far less than the one in use, comes from a failure where it was made: it must not reach every index within a day
+  let had = 0
+  try { had = Number(JSON.parse(fs.readFileSync(metaFile, 'utf8')).withRows) || 0 } catch {}
+  if (!idx.withRows || (had >= 1000 && idx.withRows < had / 2)) throw new Error(`the published seed answers ${idx.withRows || 0} episodes${had ? `, the one in use ${had}` : ''}: not taken over`)
   let workMenusIndexed = 0
   if (extracted.includes(WORK_MENUS_REL)) {
     const wmIdx = await buildWorkMenusIndex(nextFile(WORK_MENUS_REL), path.join(next, 'work-menus.idx.json'))
