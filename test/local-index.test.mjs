@@ -922,6 +922,13 @@ test('an import after a killed one starts from the whole old seed, and two do no
   fs.renameSync = (from, to) => { if (String(from).includes('.incoming') && String(to).endsWith('answers.idx.json')) throw new Error('disk full'); return rename(from, to) }
   try { await assert.rejects(bring('c', '[c] Show - 01')) } finally { fs.renameSync = rename }
   assert.equal(top(), 'a')
+  // Killed the same way long ago, its number another program's by now
+  for (const f of files) fs.renameSync(f, `${f}.old`)
+  fs.mkdirSync(path.join(dir, `.incoming.${process.ppid}`))
+  fs.writeFileSync(path.join(dir, '.swap-added.json'), JSON.stringify({ pid: process.ppid, added: [] }))
+  for (const f of [`.incoming.${process.ppid}`, '.swap-added.json']) fs.utimesSync(path.join(dir, f), new Date(Date.now() - 7200_000), new Date(Date.now() - 7200_000))
+  assert.equal(top(), 'a')
+  fs.rmSync(path.join(dir, `.incoming.${process.ppid}`), { recursive: true })
   // Another process is at it (this one's parent stands in for it), and then no more
   const marker = path.join(dir, '.swap-added.json')
   fs.writeFileSync(marker, JSON.stringify({ pid: process.ppid, added: [] }))
@@ -935,13 +942,23 @@ test('an import after a killed one starts from the whole old seed, and two do no
   fs.renameSync(answers, `${answers}.old.7`)
   fs.writeFileSync(answers, line('d', '[d] Show - 01 of a build'))
   fs.writeFileSync(path.join(dir, 'bonuses.json'), '{}')
-  fs.writeFileSync(path.join(dir, '.swap.json'), JSON.stringify([[answers, `${answers}.old.7`], [path.join(dir, 'bonuses.json'), null], [files[1], `${files[1]}.old.7`]]) + '\nbegun')
+  fs.writeFileSync(path.join(dir, '.swap.json'), JSON.stringify([[answers, `${answers}.old.7`], [path.join(dir, 'bonuses.json'), null], [files[1], `${files[1]}.old.7`], [files[2], `${files[2]}.old.7`]].map((m) => m.map((f) => f && f.replace(dir, 'Z:\\\\made\\\\there')))) + '\nbegun') // (the builder has the folder elsewhere)
   fs.writeFileSync(path.join(dir, '.build.pid'), String(process.pid))
   top()
   assert.equal(fs.existsSync(path.join(dir, '.swap.json')), true, 'not while it runs')
+  await assert.rejects(bring('e', '[e] Show - 01'), /dataset build is at work/)
   fs.utimesSync(path.join(dir, '.build.pid'), long, long)
+  const reader = fs.openSync(answers, 'r') // (Windows replaces no file that somebody has open)
   assert.equal(top(), 'c')
+  fs.closeSync(reader)
   assert.deepEqual(['.swap.json', 'bonuses.json'].map((f) => fs.existsSync(path.join(dir, f))), [false, false])
+  // One that cannot be undone is not opened: the index of one seed finds nothing in the answers of another
+  fs.writeFileSync(path.join(dir, '.swap.json'), JSON.stringify([['/elsewhere/answers.idx.json', null]]) + '\nbegun')
+  const half = openSeedStore(dir)
+  assert.equal(half.ready, false)
+  half.close()
+  fs.rmSync(path.join(dir, '.swap.json'))
+  assert.equal(top(), 'c')
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

@@ -363,6 +363,7 @@ async function importSeedFiles ({
   const moved = []
   const placed = []
   // Written down first: which of them the old seed did not have, for the case that this process does not live to the end
+  if (buildsNow(dir) || fs.existsSync(path.join(dir, '.swap.json'))) throw new Error('a dataset build is at work here, or was stopped half way')
   const added = JSON.stringify({ pid: process.pid, added: files.filter((rel) => !fs.existsSync(path.join(dir, ...rel.split('/')))) })
   try { fs.writeFileSync(path.join(dir, ADDED_REL), added, { flag: 'wx' }) } catch (e) {
     if (e.code !== 'EEXIST') throw e
@@ -542,19 +543,45 @@ function swapOf (dir) {
   try { it = JSON.parse(fs.readFileSync(path.join(dir, ADDED_REL), 'utf8')); age = Date.now() - fs.statSync(path.join(dir, ADDED_REL)).mtimeMs } catch {}
   return { added: Array.isArray(it?.added) ? it.added : [], running: age < 10 * 60_000 && Number(it?.pid) > 0 && it.pid !== process.pid && isAlive(it.pid) } // (a few renames: after that the number is another program's)
 }
+/** Whether a dataset build (rebuild-seed.mjs of the release index) is at work here: it writes down its process and renews that each minute. */
+function buildsNow (dir) {
+  try {
+    const held = path.join(dir, '.build.pid')
+    const pid = Number(fs.readFileSync(held, 'utf8'))
+    return pid > 0 && Date.now() - fs.statSync(held).mtimeMs < 30 * 60_000 && isAlive(pid)
+  } catch { return false }
+}
+/** Windows replaces no file that is open, but lets it be moved aside. */
+function replaceFile (from, to) {
+  try { fs.renameSync(from, to) } catch (e) {
+    if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e
+    const gone = `${to}.tmp.${process.pid}`
+    fs.renameSync(to, gone)
+    fs.renameSync(from, to)
+    try { fs.rmSync(gone, { force: true }) } catch {}
+  }
+}
+/** Whether files of two seeds may stand here side by side: a swap that was begun, and neither ended nor undone. */
+const isHalfSwapped = (dir) => {
+  const has = (f) => fs.existsSync(path.join(dir, f))
+  return has('.swap.json') || (!has('seed-meta.json') && (has('seed-meta.json.old') || has(ADDED_REL)))
+}
 /** A dataset build (put-in-place.mjs of the release index) that was killed while its files changed places here: undone from what it wrote down. */
 function undoKilledBuild (dir) {
   const log = path.join(dir, '.swap.json')
   if (!fs.existsSync(log)) return
-  const held = path.join(dir, '.build.pid') // a build renews it each minute
-  const builder = fs.existsSync(held) && Date.now() - fs.statSync(held).mtimeMs < 30 * 60_000 ? Number(fs.readFileSync(held, 'utf8')) : 0
-  if (builder && isAlive(builder)) return
+  if (buildsNow(dir)) return
   const [list, begun] = fs.readFileSync(log, 'utf8').split('\n')
-  const moves = begun ? JSON.parse(list) : []
-  if (!moves.every(([to]) => path.resolve(to).toLowerCase().startsWith((dir + path.sep).toLowerCase()))) return // built under another path: its next run undoes it
+  // The builder may know this folder by another path (a container has it elsewhere): the place of the meta file says which
+  const plain = (f) => String(f).replace(/\\/g, '/')
+  const all = begun ? JSON.parse(list) : []
+  const root = plain(all.find(([to]) => /(?:^|[\\/])seed-meta\.json$/.test(to))?.[0] || '').replace(/seed-meta\.json$/, '')
+  const here = (f) => f && path.join(dir, ...plain(f).slice(root.length).split('/'))
+  if (all.length && (!root || !all.flat().every((f) => !f || (plain(f).startsWith(root) && !plain(f).slice(root.length).split('/').includes('..'))))) return
+  const moves = all.map(([to, aside]) => [here(to), here(aside)])
   for (const [to, aside] of moves.reverse()) {
     if (!aside) fs.rmSync(to, { force: true })
-    else if (fs.existsSync(aside)) { fs.renameSync(aside, to); fs.rmSync(aside, { force: true }) }
+    else if (fs.existsSync(aside)) { replaceFile(aside, to); fs.rmSync(aside, { force: true }) }
   }
   fs.rmSync(log, { force: true })
 }
@@ -569,14 +596,14 @@ function putBackMoved (dir) {
     return
   }
   if (!fs.existsSync(`${meta}.old`) && !fs.existsSync(path.join(dir, ADDED_REL))) return // (the very first import has no old ones: what it had placed goes)
-  const busy = fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now
+  const busy = !fs.existsSync(path.join(dir, ADDED_REL)) && fs.readdirSync(dir).some((f) => { // the import of another process that is at it right now (one that wrote down what it does was looked at above)
     const pid = Number(f.match(/^\.incoming\.(\d+)$/)?.[1])
     if (!pid || pid === process.pid) return false
     return isAlive(pid)
   })
   if (busy) return
   for (const f of all) { // what only the new one brought does not stay beside the old
-    if (fs.existsSync(`${f}.old`)) fs.renameSync(`${f}.old`, f)
+    if (fs.existsSync(`${f}.old`)) replaceFile(`${f}.old`, f)
     else if (added.some((rel) => path.join(dir, ...String(rel).split('/')) === f)) fs.rmSync(f, { force: true })
   }
   fs.rmSync(path.join(dir, ADDED_REL), { force: true })
@@ -602,6 +629,7 @@ export function openSeedStore (seedDir) {
     close()
     meta = null
     try { putBackMoved(dir) } catch {}
+    if (isHalfSwapped(dir)) return false // the index of one and the answers of another would find nothing, unnoticed
     if (!fs.existsSync(indexFile) || !fs.existsSync(answersFile)) return false
     try {
       const parsed = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
