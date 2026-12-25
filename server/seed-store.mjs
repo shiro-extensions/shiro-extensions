@@ -911,9 +911,11 @@ function isNzbOnlySeedRow (r) {
         for (const m of menuBucketRows[bName]) {
           const k = rowDedupeKey(m)
           if (byKey.has(k)) continue
-          const copy = { ...m, bucket: bName }
+          // A pack with too few files for this episode (`sureTo`) may hold it all the same: a possible match here
+          const doubted = Number(m.sureTo) > 0 && ep > Number(m.sureTo)
+          const copy = { ...m, bucket: doubted ? 'possible' : bName, ...(doubted ? { possibleReason: m.possibleReason || 'name_unconfirmed' } : {}) }
           byKey.set(k, copy)
-          bucketLists[bName].push(copy)
+          bucketLists[copy.bucket].push(copy)
         }
       }
     }

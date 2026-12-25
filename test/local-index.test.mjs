@@ -730,6 +730,27 @@ test('Round-2 regressions: Ep 1 single-ep guard, baked crown/order parity, disjo
   }
 })
 
+test('a pack with too few files is a possible match behind them, unless it was proved there', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-few-'))
+  try {
+    const row = (c, name, extra) => ({ btih: HEX(c), kind: 'torrent', name, seeders: 9, size: 9e9, isBatch: true, terms: [], ...extra })
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 45, rows: [row('a', '[G] Show pt. 1', { receipt: { pipeline: 'shiru' } })] }) + '\n')
+    fs.writeFileSync(path.join(tmp, 'work-menus.jsonl'), JSON.stringify({ anilistId: 7, episodes: 50, sections: { recommended: [row('a', '[G] Show pt. 1', { sureTo: 17, crown: 'best' }), row('b', '[G] Show [BD]')] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(path.join(tmp, 'work-menus.jsonl'), path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    const at = (ep) => { const { sections: s, autoplay } = store.getRankPayload(7, ep); return [s.recommended.map((r) => r.hash[0]).sort().join(''), s.possible.map((r) => r.hash[0]).join(''), Boolean(autoplay?.includes(HEX('a')))] }
+    assert.deepEqual([at(17).slice(0, 2), at(18), at(45).slice(0, 2)], [['ab', ''], ['b', 'a', false], ['ab', '']])
+    const [doubted] = store.getRankPayload(7, 18).sections.possible
+    assert.deepEqual([doubted.crown, doubted.rejectReason], [null, 'name_unconfirmed'])
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a batch of a part of the season is offered only for its episodes, and an unconfirmed name only as a possible match', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-parts-'))
   try {
