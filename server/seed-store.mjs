@@ -926,7 +926,7 @@ function isNzbOnlySeedRow (r) {
       const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
-      if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && normalizedRaw.receipt) { // proved for this episode
+      if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && (normalizedRaw.receipt || Number(normalizedRaw.episodeNumber) === ep)) { // proved for this episode, or placed on it by its number
         bucketLists.possible.splice(bucketLists.possible.indexOf(existing), 1)
         byKey.delete(k)
       } else if (existing) {
