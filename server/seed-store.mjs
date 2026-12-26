@@ -920,6 +920,16 @@ function isNzbOnlySeedRow (r) {
       }
     }
 
+    /** The Usenet post of a torrent, or its torrent: the same files, and so the same verdict for this episode. */
+    const moveTwin = (k, proved, reason) => {
+      const twin = byKey.get(k.startsWith('nzb:') ? k.replace('nzb:', 'torrent:') : k.replace('torrent:', 'nzb:'))
+      if (!twin || twin.receipt || byKey.get(k) === twin || twin.bucket === 'external' || (twin.bucket === 'possible') !== proved) return
+      bucketLists[twin.bucket].splice(bucketLists[twin.bucket].indexOf(twin), 1)
+      if (proved) { delete twin.possibleReason; twin.ladderSection = null } else twin.possibleReason = reason
+      twin.bucket = classifyExtraRow({ ...twin, bucket: undefined })
+      bucketLists[twin.bucket].push(twin)
+    }
+
     const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
       if (!raw || isBlockedAdultRow(raw)) return
       // Proved for episode 1, or only possibly it: the number may go on from an earlier season
@@ -931,12 +941,14 @@ function isNzbOnlySeedRow (r) {
       if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && (normalizedRaw.receipt || Number(normalizedRaw.episodeNumber) === ep)) { // proved for this episode, or placed on it by its number
         bucketLists.possible.splice(bucketLists.possible.indexOf(existing), 1)
         byKey.delete(k)
+        if (normalizedRaw.receipt) moveTwin(k, true)
       } else if (existing && existing.bucket !== 'possible' && existing.bucket !== 'external' && normalizedRaw.possibleReason && !existing.receipt && existing.fromMenu) {
         // The menu is sure of it, and the answer for this episode is not: it knows more of the episode
         bucketLists[existing.bucket].splice(bucketLists[existing.bucket].indexOf(existing), 1)
         existing.bucket = 'possible'
         existing.possibleReason = normalizedRaw.possibleReason
         bucketLists.possible.push(existing)
+        moveTwin(k, false, normalizedRaw.possibleReason)
         return
       } else if (existing) {
         delete existing.fromMenu // it is in the answer too
