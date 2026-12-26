@@ -771,6 +771,27 @@ test('a pack with too few files is a possible match behind them, unless it was p
   }
 })
 
+test('what the answer of an episode doubts is no surer in the menu, and what it proves is not marked as possible', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-doubt-'))
+  try {
+    const row = (c, extra) => ({ btih: HEX(c), kind: 'torrent', name: `[G] Show ${c}`, seeders: 9, size: 9e9, isBatch: true, terms: [], ...extra })
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl'), menus = path.join(tmp, 'work-menus.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 1, rows: [row('b', { receipt: { pipeline: 'shiru' }, ladderSection: 'possible' }), row('c')], possible: [row('a', { possibleReason: 'name_unconfirmed' }), row('c', { possibleReason: 'name_unconfirmed' })] }) + '\n')
+    fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 12, sections: { recommended: [row('a'), row('c')], possible: [row('b', { possibleReason: 'name_unconfirmed', ladderSection: 'possible' })] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    const { sections } = store.getRankPayload(7, 1)
+    assert.deepEqual([sections.recommended.map((r) => r.hash[0]).sort(), sections.possible.map((r) => r.hash[0])], [['b', 'c'], ['a']])
+    assert.notEqual(sections.recommended.find((r) => r.hash[0] === 'b').ladderSection, 'possible')
+    assert.deepEqual(store.getRankPayload(7, 2).sections.recommended.map((r) => r.hash[0]).sort(), ['a', 'c'], 'of another episode the menu is as sure as before')
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a batch of a part of the season is offered only for its episodes, and an unconfirmed name only as a possible match', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-parts-'))
   try {

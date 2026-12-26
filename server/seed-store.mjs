@@ -913,7 +913,7 @@ function isNzbOnlySeedRow (r) {
           if (byKey.has(k)) continue
           // A pack with too few files for this episode, or another volume (`sureFrom`, `sureTo`), or whose files leave it out (`sureGaps`), may hold it all the same: a possible match here
           const doubted = (Number(m.sureTo) > 0 && ep > Number(m.sureTo)) || (Number(m.sureFrom) > 0 && ep < Number(m.sureFrom)) || (Array.isArray(m.sureGaps) && m.sureGaps.includes(ep))
-          const copy = { ...m, bucket: doubted ? 'possible' : bName, ...(doubted ? { possibleReason: m.possibleReason || 'name_unconfirmed' } : {}) }
+          const copy = { ...m, fromMenu: true, bucket: doubted ? 'possible' : bName, ...(doubted ? { possibleReason: m.possibleReason || 'name_unconfirmed' } : {}) }
           byKey.set(k, copy)
           bucketLists[copy.bucket].push(copy)
         }
@@ -931,7 +931,15 @@ function isNzbOnlySeedRow (r) {
       if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && (normalizedRaw.receipt || Number(normalizedRaw.episodeNumber) === ep)) { // proved for this episode, or placed on it by its number
         bucketLists.possible.splice(bucketLists.possible.indexOf(existing), 1)
         byKey.delete(k)
+      } else if (existing && existing.bucket !== 'possible' && existing.bucket !== 'external' && normalizedRaw.possibleReason && !existing.receipt && existing.fromMenu) {
+        // The menu is sure of it, and the answer for this episode is not: it knows more of the episode
+        bucketLists[existing.bucket].splice(bucketLists[existing.bucket].indexOf(existing), 1)
+        existing.bucket = 'possible'
+        existing.possibleReason = normalizedRaw.possibleReason
+        bucketLists.possible.push(existing)
+        return
       } else if (existing) {
+        delete existing.fromMenu // it is in the answer too
         // Hydrate delivery/metadata fields without clobbering baked ladder bucket/order/crown/seeders!
         if (!existing.file && normalizedRaw.file) existing.file = normalizedRaw.file
         if (!existing.webSeedUrl && normalizedRaw.webSeedUrl) existing.webSeedUrl = normalizedRaw.webSeedUrl
@@ -950,7 +958,7 @@ function isNzbOnlySeedRow (r) {
         return
       }
       const bName = classifyExtraRow(normalizedRaw)
-      const copy = { ...normalizedRaw, bucket: bName }
+      const copy = { ...normalizedRaw, bucket: bName, ...(bName !== 'possible' && normalizedRaw.ladderSection === 'possible' ? { ladderSection: null } : {}) }
       byKey.set(k, copy)
       if (preferFront && bName === 'recommended') bucketLists[bName].unshift(copy)
       else bucketLists[bName].push(copy)
