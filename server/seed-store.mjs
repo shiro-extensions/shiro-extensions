@@ -931,6 +931,28 @@ function isNzbOnlySeedRow (r) {
       bucketLists[twin.bucket].push(twin)
     }
 
+    /** Puts what the answer proves first for this episode before all but the releases SeaDex lists: the menu had doubted it, or had it as a single file. */
+    const lead = (row) => {
+      const l = bucketLists.recommended, at = l.indexOf(row)
+      if (at >= 0) l.splice(at, 1)
+      let to = 0
+      while (to < l.length && l[to].seadexBest) to++
+      l.splice(to, 0, row)
+      if (!row.seadex) { row.type = 'best'; row.crown = 'best' }
+    }
+    /** … and before what nobody proved and the ladder of the menu has no place for: single files of this episode, and packs it had as one file (`wasSingle`). */
+    const leadProved = () => {
+      if (ep <= 1 || !baseRows[0]?.receipt) return
+      for (const l of [bucketLists.recommended, bucketLists.foreign]) {
+        const at = l.findIndex((r) => r.receipt)
+        if (at < 1) continue
+        const row = l[at], before = l.slice(0, at), late = before.filter((r) => !r.receipt && !r.seadexBest && (r.wasSingle || r.fromAnswer))
+        if (!late.length) continue
+        l.splice(0, at + 1, ...before.filter((r) => !late.includes(r)), row, ...late)
+        for (const r of late) if (r.crown === 'best' || r.type === 'best') { r.crown = null; r.type = 'alt' }
+        if (l === bucketLists.recommended && l[0] === row && !row.seadex) { row.type = 'best'; row.crown = 'best' }
+      }
+    }
     const mergeEpisodeRow = (raw, { preferFront = false } = {}) => {
       if (!raw || isBlockedAdultRow(raw)) return
       // Proved for episode 1, or only possibly it: the number may go on from an earlier season
@@ -952,6 +974,8 @@ function isNzbOnlySeedRow (r) {
         return
       } else if (existing) {
         delete existing.fromMenu // it is in the answer too
+        if (normalizedRaw.receipt) existing.receipt ??= normalizedRaw.receipt
+        if (normalizedRaw.receipt && raw === baseRows[0] && ep > 1 && existing.wasSingle && existing.bucket === 'recommended') lead(existing)
         // Hydrate delivery/metadata fields without clobbering baked ladder bucket/order/crown/seeders!
         if (!existing.file && normalizedRaw.file) existing.file = normalizedRaw.file
         if (!existing.webSeedUrl && normalizedRaw.webSeedUrl) existing.webSeedUrl = normalizedRaw.webSeedUrl
@@ -973,9 +997,10 @@ function isNzbOnlySeedRow (r) {
       const twin = twinOf(k), placed = Boolean(normalizedRaw.receipt) || Number(normalizedRaw.episodeNumber) === ep
       if (twin?.fromMenu && twin.bucket === 'possible' && !normalizedRaw.possibleReason && !placed) normalizedRaw = { ...normalizedRaw, possibleReason: twin.possibleReason || 'name_unconfirmed' }
       const bName = classifyExtraRow(normalizedRaw)
-      const copy = { ...normalizedRaw, bucket: bName, ...(bName !== 'possible' && normalizedRaw.ladderSection === 'possible' ? { ladderSection: null } : {}) }
+      const copy = { ...normalizedRaw, bucket: bName, ...(preferFront ? { fromAnswer: true } : {}), ...(bName !== 'possible' && normalizedRaw.ladderSection === 'possible' ? { ladderSection: null } : {}) }
       byKey.set(k, copy)
-      if (preferFront && bName === 'recommended') bucketLists[bName].unshift(copy)
+      if (existing && normalizedRaw.receipt && raw === baseRows[0] && bName === 'recommended') lead(copy)
+      else if (preferFront && bName === 'recommended') bucketLists[bName].unshift(copy)
       else bucketLists[bName].push(copy)
       if (normalizedRaw.receipt || (twin && placed && !normalizedRaw.possibleReason)) moveTwin(k, true)
       else if (twin?.fromMenu && normalizedRaw.possibleReason) moveTwin(k, false, normalizedRaw.possibleReason)
@@ -986,6 +1011,7 @@ function isNzbOnlySeedRow (r) {
     for (const r of baseRows) {
       mergeEpisodeRow(r, { preferFront: !menuBucketRows || ep > 1 })
     }
+    leadProved()
     for (const r of pickRanked) {
       if (!r) continue
       const h = String(r.hash || r.btih || '').toLowerCase()

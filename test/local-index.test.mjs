@@ -792,6 +792,27 @@ test('what the answer of an episode doubts is no surer in the menu, and what it 
   }
 })
 
+test('what is proved for an episode leads before what the menu took for one file, and single files nobody proved', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-lead-'))
+  try {
+    const row = (c, extra) => ({ btih: HEX(c), kind: 'torrent', name: `[G] Show ${c}`, seeders: 9, size: 9e9, isBatch: true, terms: [], ...extra }), proved = (c, extra) => row(c, { receipt: { pipeline: 'shiru' }, isBatch: undefined, ...extra })
+    const single = (ep) => row('d', { isBatch: false, episodeNumber: ep, seeders: null })
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl'), menus = path.join(tmp, 'work-menus.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, [{ episode: 1, rows: [proved('a', { type: 'best', crown: 'best' })] }, { episode: 2, rows: [proved('b'), single(2)] }, { episode: 3, rows: [proved('e'), single(3)] }].map((x) => JSON.stringify({ anilistId: 7, ...x })).join('\n') + '\n')
+    fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 12, sections: { recommended: [row('c', { wasSingle: true, type: 'best', crown: 'best' }), row('b'), row('f'), row('e', { wasSingle: true })], possible: [row('a', { possibleReason: 'name_unconfirmed' })] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    const at = (ep) => { const l = store.getRankPayload(7, ep).sections.recommended; return [l.map((r) => r.hash[0]).join(''), l.filter((r) => r.crown === 'best').map((r) => r.hash[0]).join('')] }
+    assert.deepEqual([at(1), at(2), at(3)], [['acbfe', 'a'], ['bdcfe', 'b'], ['edcbf', 'e']])
+    assert.deepEqual(at(4), ['cbfe', 'c'], 'where nothing is proved the ladder stays as it is')
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('one verdict for a torrent and its Usenet post, also where the menu has only one of them', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-twin-'))
   try {
