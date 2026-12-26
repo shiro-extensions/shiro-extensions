@@ -737,13 +737,14 @@ test('a pack with too few files is a possible match behind them, unless it was p
     const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl')
     fs.mkdirSync(path.dirname(answers), { recursive: true })
     fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 45, rows: [row('a', '[G] Show pt. 1', { receipt: { pipeline: 'shiru' } })] }) + '\n')
-    fs.writeFileSync(path.join(tmp, 'work-menus.jsonl'), JSON.stringify({ anilistId: 7, episodes: 50, sections: { recommended: [row('a', '[G] Show pt. 1', { sureTo: 17, crown: 'best' }), row('b', '[G] Show [BD]'), row('c', '[G] Show Vol.3', { sureFrom: 3, sureTo: 9 })] } }) + '\n')
+    fs.writeFileSync(path.join(tmp, 'work-menus.jsonl'), JSON.stringify({ anilistId: 7, episodes: 50, sections: { recommended: [row('a', '[G] Show pt. 1', { sureTo: 17, crown: 'best' }), row('b', '[G] Show [BD]'), row('c', '[G] Show Vol.3', { sureFrom: 3, sureTo: 9 }), row('d', '[G] Show [DVD]', { sureTo: 30, sureGaps: [18, 20] })] } }) + '\n')
     await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
     await buildWorkMenusIndex(path.join(tmp, 'work-menus.jsonl'), path.join(tmp, 'work-menus.idx.json'))
     const store = openSeedStore(tmp)
     const at = (ep) => { const { sections: s, autoplay } = store.getRankPayload(7, ep); return [s.recommended.map((r) => r.hash[0]).sort().join(''), s.possible.map((r) => r.hash[0]).join(''), Boolean(autoplay?.includes(HEX('a')))] }
-    assert.deepEqual([at(17).slice(0, 2), at(18), at(45).slice(0, 2)], [['ab', 'c'], ['b', 'ac', false], ['ab', 'c']])
+    assert.deepEqual([at(17).slice(0, 2), at(18), at(45).slice(0, 2)], [['abd', 'c'], ['b', 'acd', false], ['ab', 'cd']])
     assert.deepEqual([2, 3, 9, 10].map((ep) => at(ep)[1]), ['c', '', '', 'c'])
+    assert.deepEqual([19, 20, 21].map((ep) => at(ep)[0]), ['bd', 'b', 'bd'], 'what its files leave out')
     const [doubted] = store.getRankPayload(7, 18).sections.possible
     assert.deepEqual([doubted.crown, doubted.rejectReason], [null, 'name_unconfirmed'])
     store.close()
