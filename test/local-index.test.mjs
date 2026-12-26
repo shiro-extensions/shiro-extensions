@@ -730,6 +730,24 @@ test('Round-2 regressions: Ep 1 single-ep guard, baked crown/order parity, disjo
   }
 })
 
+test('a box is no episode, and an episode number left empty is none', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-box-'))
+  try {
+    const row = (c, name, extra) => ({ btih: HEX(c), kind: 'torrent', name, seeders: 9, size: 9e9, terms: [], ...extra })
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 1, rows: [row('a', '[G] Test Show BD BOX 02 [1080p]'), row('b', '[G] Test Show - 05 [1080p]', { episodeNumber: null }), row('c', '[G] Test Show - 01 [1080p]', { isBatch: false, episodeNumber: null }), row('d', '[G] Test Show Disc 03 [1080p]')] }) + '\n')
+    fs.writeFileSync(path.join(tmp, 'work-menus.jsonl'), JSON.stringify({ anilistId: 7, episodes: 12, sections: { recommended: [] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(path.join(tmp, 'work-menus.jsonl'), path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    assert.equal(store.getRankPayload(7, 1).sections.recommended.map((r) => r.hash[0]).sort().join(''), 'acd')
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a pack with too few files is a possible match behind them, unless it was proved there', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-few-'))
   try {

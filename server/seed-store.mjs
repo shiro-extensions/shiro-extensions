@@ -761,7 +761,7 @@ export function openSeedStore (seedDir) {
     const isSfwWork = menu ? menu.isAdult === false : false
     const isBlockedAdultRow = (r) => isSfwWork && (r?.adult === true || String(r?.host || r?.site || '').toLowerCase() === 'sukebei')
 
-const EXPLICIT_BATCH_WORD_RE = /\b(?:batch|complete|collection|full\s*series|box\s*set|bd-?box|dvd-?box|s0?\d\s*[-~–—]\s*s?0?\d|season\s*\d\s*[-~–—]\s*\d)\b/i
+const EXPLICIT_BATCH_WORD_RE = /\b(?:batch|complete|collection|full\s*series|box\s*set|(?:bd|dvd|blu-?ray)[\s-]?box|s0?\d\s*[-~–—]\s*s?0?\d|season\s*\d\s*[-~–—]\s*\d)\b/i
 function hasValidEpisodeRangeSeed (s) {
   if (EXPLICIT_BATCH_WORD_RE.test(s)) return true
   const cleaned = String(s || '')
@@ -797,9 +797,9 @@ function extractSingleEpFromTitle (name) {
     /\bep(?:isode)?\.?\s*0*(\d{1,4})(?!\s*[-~–—]\s*\d)/i,
     /第\s*0*(\d{1,4})\s*[话話集](?!\s*[-~–—])/,
     /(?:^|\s)[-–—]\s*0*(\d{1,4})(?:v\d)?(?!\s*[-~–—]\s*\d)(?!\s*(?:st|nd|rd|th)\b)(?!\s*(?:fps|bit|k?bps|mb|gb|hz|ch)\b)(?:\s*(?:END|FINAL|FIN|QC|RAW|HDTV|WEB(?:RIP|-?DL)?|BD(?:RIP)?|DVD(?:RIP)?|VF|VOSTFR))?(?=\s*(?:[-–—]\s+\S|\||「|『|【|《|〈|\[|\(|\{|\.|_|$|\b(?:raw|audio|vostfr|vf|ita|sub(?:s)?|dub|eng|spa|ger|fre|pt-?br|hdtv|web(?:rip|-?dl)?|bd(?:rip)?|dvd(?:rip)?|hevc|avc|av1|x26[45]|h\.?26[45]|10-?bit|hi10|multi|dual|\d{3,4}p)\b))/i,
-    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg|s))\s0*(\d{1,3})v\d(?=\s*(?:\||「|『|【|\[|\(|\{|\.|_|$|\b(?:1080|720|480|576|x26|h\.?26|hevc|web|bd|dvd|hdtv)))/i,
-    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg|galaxy|eva|unit|type|model|class|mark|mk|ver|version))\s0(\d{1,3})(?:v\d)?(?=\s*(?:raw\b|\||「|『|【|\[|\(|\{|\.|_|$))/i,
-    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|gundam|cyborg))_0*(\d{1,4})(?:v\d)?_(?=\[|\(|raw\b|\d{3,4}p|x26|h\.?26|hevc|bd|dvd|web)/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|box|dis[ck]|set|bd|dvd|gundam|cyborg|s))\s0*(\d{1,3})v\d(?=\s*(?:\||「|『|【|\[|\(|\{|\.|_|$|\b(?:1080|720|480|576|x26|h\.?26|hevc|web|bd|dvd|hdtv)))/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|box|dis[ck]|set|bd|dvd|gundam|cyborg|galaxy|eva|unit|type|model|class|mark|mk|ver|version))\s0(\d{1,3})(?:v\d)?(?=\s*(?:raw\b|\||「|『|【|\[|\(|\{|\.|_|$))/i,
+    /(?<!\b(?:part|vol|volume|season|cour|movie|film|ova|box|dis[ck]|set|bd|dvd|gundam|cyborg))_0*(\d{1,4})(?:v\d)?_(?=\[|\(|raw\b|\d{3,4}p|x26|h\.?26|hevc|bd|dvd|web)/i,
     /[_\s]0*(\d{1,4})(?:v\d)?(?=[_\s]*(?:\[[0-9a-f]{8}\]|\.(?:mkv|mp4|avi|m4v|ts|wmv|flv)$))/i
   ]
   for (const re of patterns) {
@@ -826,7 +826,7 @@ function isNzbOnlySeedRow (r) {
     const isMultiEpWork = menu ? Number(menu.episodes || 1) > 1 : false
     const isWrongSingleEpForEp1 = (r, { fromMenu = false } = {}) => {
       if (ep !== 1 || !r || r.isBatch === true) return false
-      const explicitEp = Number.isFinite(Number(r.episodeNumber)) ? Number(r.episodeNumber) : null
+      const explicitEp = r.episodeNumber != null && r.episodeNumber !== '' && Number.isFinite(Number(r.episodeNumber)) ? Number(r.episodeNumber) : null
       const parsedEp = explicitEp ?? extractSingleEpFromTitle(r.name || r.title || '')
       if (parsedEp != null && parsedEp > 1) return true
       if (!fromMenu && r.isBatch === false && isMultiEpWork) {
