@@ -921,8 +921,9 @@ function isNzbOnlySeedRow (r) {
     }
 
     /** The Usenet post of a torrent, or its torrent: the same files, and so the same verdict for this episode. */
+    const twinOf = (k) => byKey.get(k.startsWith('nzb:') ? k.replace('nzb:', 'torrent:') : k.replace('torrent:', 'nzb:'))
     const moveTwin = (k, proved, reason) => {
-      const twin = byKey.get(k.startsWith('nzb:') ? k.replace('nzb:', 'torrent:') : k.replace('torrent:', 'nzb:'))
+      const twin = twinOf(k)
       if (!twin || twin.receipt || byKey.get(k) === twin || twin.bucket === 'external' || (twin.bucket === 'possible') !== proved) return
       bucketLists[twin.bucket].splice(bucketLists[twin.bucket].indexOf(twin), 1)
       if (proved) { delete twin.possibleReason; twin.ladderSection = null } else twin.possibleReason = reason
@@ -935,13 +936,12 @@ function isNzbOnlySeedRow (r) {
       // Proved for episode 1, or only possibly it: the number may go on from an earlier season
       if (!raw?.possibleReason && !raw?.receipt && isWrongSingleEpForEp1(raw)) return
       if (!raw?.receipt && ep === 1 && raw?.isBatch === false && Number(raw?.episodeNumber) > 1) return // which one it is was found
-      const normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
+      let normalizedRaw = isNzbOnlySeedRow(raw) ? { ...raw, kind: 'nzb' } : raw
       const k = rowDedupeKey(normalizedRaw)
       const existing = byKey.get(k)
       if (existing?.bucket === 'possible' && !normalizedRaw.possibleReason && (normalizedRaw.receipt || Number(normalizedRaw.episodeNumber) === ep)) { // proved for this episode, or placed on it by its number
         bucketLists.possible.splice(bucketLists.possible.indexOf(existing), 1)
         byKey.delete(k)
-        if (normalizedRaw.receipt) moveTwin(k, true)
       } else if (existing && existing.bucket !== 'possible' && existing.bucket !== 'external' && normalizedRaw.possibleReason && !existing.receipt && existing.fromMenu) {
         // The menu is sure of it, and the answer for this episode is not: it knows more of the episode
         bucketLists[existing.bucket].splice(bucketLists[existing.bucket].indexOf(existing), 1)
@@ -969,11 +969,16 @@ function isNzbOnlySeedRow (r) {
         }
         return
       }
+      // The menu may have the other of the two alone: what it doubts, only a proof or a number of this episode makes sure
+      const twin = twinOf(k), placed = Boolean(normalizedRaw.receipt) || Number(normalizedRaw.episodeNumber) === ep
+      if (twin?.fromMenu && twin.bucket === 'possible' && !normalizedRaw.possibleReason && !placed) normalizedRaw = { ...normalizedRaw, possibleReason: twin.possibleReason || 'name_unconfirmed' }
       const bName = classifyExtraRow(normalizedRaw)
       const copy = { ...normalizedRaw, bucket: bName, ...(bName !== 'possible' && normalizedRaw.ladderSection === 'possible' ? { ladderSection: null } : {}) }
       byKey.set(k, copy)
       if (preferFront && bName === 'recommended') bucketLists[bName].unshift(copy)
       else bucketLists[bName].push(copy)
+      if (normalizedRaw.receipt || (twin && placed && !normalizedRaw.possibleReason)) moveTwin(k, true)
+      else if (twin?.fromMenu && normalizedRaw.possibleReason) moveTwin(k, false, normalizedRaw.possibleReason)
     }
 
     // For Ep > 1, episode-specific single-ep rows in `baseRows` lead ahead of generic series batches;

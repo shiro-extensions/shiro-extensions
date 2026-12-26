@@ -792,6 +792,26 @@ test('what the answer of an episode doubts is no surer in the menu, and what it 
   }
 })
 
+test('one verdict for a torrent and its Usenet post, also where the menu has only one of them', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-twin-'))
+  try {
+    const row = (c, extra) => ({ btih: HEX(c), kind: 'torrent', name: `[G] Show ${c}`, seeders: 9, size: 9e9, isBatch: true, terms: [], ...extra }), nzb = (c, extra) => row(c, { kind: 'nzb', nzbUrl: `https://feed.example/nzb/${c}`, ...extra })
+    const doubt = { possibleReason: 'name_unconfirmed' }
+    const answers = path.join(tmp, 'live/serve/live/episode-answers.jsonl'), menus = path.join(tmp, 'work-menus.jsonl')
+    fs.mkdirSync(path.dirname(answers), { recursive: true })
+    fs.writeFileSync(answers, JSON.stringify({ anilistId: 7, episode: 1, rows: [nzb('a', { receipt: { pipeline: 'shiru' } }), nzb('c')], possible: [row('b', doubt)] }) + '\n')
+    fs.writeFileSync(menus, JSON.stringify({ anilistId: 7, episodes: 12, sections: { recommended: [], usenet: [nzb('b')], possible: [row('a', doubt), row('c', doubt)] } }) + '\n')
+    await buildAnswersIndex(answers, path.join(tmp, 'answers.idx.json'))
+    await buildWorkMenusIndex(menus, path.join(tmp, 'work-menus.idx.json'))
+    const store = openSeedStore(tmp)
+    const { sections: s } = store.getRankPayload(7, 1)
+    assert.deepEqual([[...s.recommended, ...s.usenet].map((r) => r.hash[0]), s.possible.map((r) => r.hash[0]).sort()], [['a', 'a'], ['b', 'b', 'c', 'c']], 'a proof makes both sure, a doubt neither')
+    store.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('a batch of a part of the season is offered only for its episodes, and an unconfirmed name only as a possible match', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-parts-'))
   try {
