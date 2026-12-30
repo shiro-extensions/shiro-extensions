@@ -1,7 +1,7 @@
 {
-  "name": "@aitsukinakuru67/shiru-extensions",
+  "name": "@shiro-extensions/shiro-extensions",
   "version": "1.2.146",
-  "description": "Standalone structured-list extensions for Shiru (on-device matcher + remote release index via list(query))",
+  "description": "Standalone structured-list extensions for Shiro (on-device matcher + remote release index via list(query))",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "main": "index.json",

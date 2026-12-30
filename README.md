@@ -1,19 +1,19 @@
-# Release Matcher for Shiru
+# Release Matcher for Shiro
 
-A torrent & Usenet release-matching extension for [Shiru](https://github.com/RockinChaos/Shiru). It searches across multiple anime sources, filters out wrong episodes, seasons, and spinoffs, and puts the highest-quality, healthiest releases at the top.
+A torrent & Usenet release-matching extension for [Shiro](https://github.com/4Lajf/Shiro). It searches across multiple anime sources, filters out wrong episodes, seasons, and spinoffs, and puts the highest-quality, healthiest releases at the top.
 
 ---
 
-## Install in Shiru
+## Install in Shiro
 
-1. Open **Settings → Extensions** in Shiru.
+1. Open **Settings → Extensions** in Shiro.
 2. Add this repository:
    ```text
-   gh:AitsukiNakuru67/shiru-extensions
+   gh:shiro-extensions/shiro-extensions
    ```
 3. Enable **Release Matcher**.
 
-It works out of the box — no extra setup or server required. Shiru will also keep it up to date automatically whenever new improvements are released.
+It works out of the box — no extra setup or server required. Shiro will also keep it up to date automatically whenever new improvements are released.
 
 ---
 
@@ -23,13 +23,13 @@ It works out of the box — no extra setup or server required. Shiru will also k
 - **Quality & health ranking** — Prioritizes curated SeaDex releases, trusted fansub groups, preferred resolution, and active seeders, while neatly separating foreign-language, unseeded, or uncertain matches.
 - **Usenet support for rare episodes** — Optionally surfaces Usenet releases alongside torrents when an older episode has no active seeders.
 - **External player downloads** — When a rare show only exists as a raw Blu-ray/DVD disc image (`BDMV` / `ISO`), archive, or legacy video format, it is clearly marked with an **External player** badge so you know it can be downloaded and played in an external player like MPV or VLC.
-- **Optional instant local search** — Works completely live on your device by default, or you can enable Shiru's optional local index during setup for near-instant episode loading.
+- **Optional instant local search** — Works completely live on your device by default, or you can enable Shiro's optional local index during setup for near-instant episode loading.
 
 ---
 
 ## Settings
 
-Click the gear icon next to **Release Matcher** in Shiru to customize optional settings:
+Click the gear icon next to **Release Matcher** in Shiro to customize optional settings:
 
 | Setting | Default | What it does |
 | --- | --- | --- |

@@ -1,9 +1,9 @@
 # Self-Hosting Your Own Pre-Built Index Server
 
-`shiru-extensions` supports **two modes** in one extension:
+`shiro-extensions` supports **two modes** in one extension:
 
-1. **On-Device Mode (zero setup, slower ~2–5 s cold search):** Configure **Feed URLs** directly in Shiru's extension settings. All fetching and matching runs on demand inside Shiru's Web Worker.
-2. **Self-Hosted Pre-Builder Mode (millisecond responses):** Run the included lightweight Node server (`server/local-index.mjs`) on your PC, home server, NAS, or VPS. It pre-builds ranked episode files ahead of time to local disk + RAM so Shiru opens episode lists in **< 5 ms**.
+1. **On-Device Mode (zero setup, slower ~2–5 s cold search):** Configure **Feed URLs** directly in Shiro's extension settings. All fetching and matching runs on demand inside Shiro's Web Worker.
+2. **Self-Hosted Pre-Builder Mode (millisecond responses):** Run the included lightweight Node server (`server/local-index.mjs`) on your PC, home server, NAS, or VPS. It pre-builds ranked episode files ahead of time to local disk + RAM so Shiro opens episode lists in **< 5 ms**.
 
 ---
 
@@ -11,8 +11,8 @@
 
 1. Clone this repository:
    ```bash
-   git clone https://github.com/AitsukiNakuru67/shiru-extensions.git
-   cd shiru-extensions
+   git clone https://github.com/shiro-extensions/shiro-extensions.git
+   cd shiro-extensions
    ```
 2. Start the local pre-builder server (pass your feed URL template(s) and optionally your AniList username so your Watching list is pre-built automatically):
 
@@ -42,8 +42,8 @@
 ## Option B — Run with Docker Compose (NAS / Home Server / VPS)
 
 ```bash
-git clone https://github.com/AitsukiNakuru67/shiru-extensions.git
-cd shiru-extensions
+git clone https://github.com/shiro-extensions/shiro-extensions.git
+cd shiro-extensions
 FEED_URLS="https://your-feed.example/api?t=tvsearch&q={query}" \
 ANILIST_USER="YourAniListName" \
 docker compose up -d --build
@@ -53,14 +53,14 @@ If exposing over the internet on a VPS, put Caddy / Nginx / Cloudflare Tunnel in
 
 ---
 
-## Connect Shiru to Your Self-Hosted Server
+## Connect Shiro to Your Self-Hosted Server
 
 You can connect either way:
 
-- **Via the Extension (`gh:AitsukiNakuru67/shiru-extensions`):**
+- **Via the Extension (`gh:shiro-extensions/shiro-extensions`):**
   1. Open **Settings → Extensions → Release Matcher → Gear Icon**.
   2. Set **Release Index URL** to `http://127.0.0.1:8787` (or your HTTPS server URL).
-- **Via Shiru's Built-In Custom Release Source:**
+- **Via Shiro's Built-In Custom Release Source:**
   1. Open **Settings → Extensions → Custom release source**.
   2. Enter `http://127.0.0.1:8787` and click **Apply**.
 
