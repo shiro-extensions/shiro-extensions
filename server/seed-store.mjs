@@ -9,6 +9,8 @@ import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
+import { extractGroupPure } from '../src/parse-title.js'
+import { findDangerousTorrentFiles, isDangerousTorrentFileName } from '../src/matcher/common/modules/torrentSafety.js'
 
 export const DEFAULT_SEED_URL = 'https://pixeldrain.com/api/filesystem/qkW71xWE/seed.tar.zst'
 export const DEFAULT_SEED_META_URL = 'https://pixeldrain.com/api/filesystem/qkW71xWE/seed.json'
@@ -17,6 +19,9 @@ const HEX40 = /^[0-9a-f]{40}$/i
 const ANSWERS_REL = 'live/serve/live/episode-answers.jsonl'
 const BONUSES_REL = 'bonuses.json'
 const WORK_MENUS_REL = 'work-menus.jsonl'
+const EPISODE_MENUS_REL = 'episode-menus.jsonl'
+const BTIH_IDX_REL = 'btih.idx.json'
+const RECENT_IDX_REL = 'recent.idx.json'
 const ADDED_REL = '.swap-added.json' // while an import swaps files: those the old seed did not have
 
 /**
@@ -243,6 +248,134 @@ export async function buildWorkMenusIndex (workMenusPath, indexPath) {
 }
 
 /**
+ * Scan `work-menus.jsonl` and `episode-answers.jsonl` in streaming passes and write an O(1)
+ * reverse lookup map: `{ "<btih>": "w:<anilistId>" | "a:<anilistId>:<episode>" }`.
+ * Work menus are scanned first so batch/work-level releases resolve with full work-menu metadata;
+ * episode answers fill in single-episode hashes across episodes 1..N.
+ */
+export async function buildBtihIndex (answersPath, workMenusPath, indexPath) {
+  const map = Object.create(null)
+  const btihRe = /"(?:btih|hash)":"([0-9a-f]{40})"/gi
+
+  const scanFile = async (filePath, keyFromHead) => {
+    if (!filePath || !fs.existsSync(filePath)) return
+    let leftover = Buffer.alloc(0)
+    const indexLine = (lineBuf) => {
+      if (!lineBuf.length) return
+      const head = lineBuf.subarray(0, Math.min(256, lineBuf.length)).toString('utf8')
+      const ref = keyFromHead(head)
+      if (!ref) return
+      const text = lineBuf.toString('utf8')
+      btihRe.lastIndex = 0
+      let m
+      while ((m = btihRe.exec(text)) !== null) {
+        const h = m[1].toLowerCase()
+        if (!map[h]) map[h] = ref
+      }
+    }
+    for await (const chunk of fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+      const combined = leftover.length ? Buffer.concat([leftover, chunk]) : chunk
+      let start = 0
+      while (true) {
+        const nl = combined.indexOf(10, start)
+        if (nl < 0) break
+        let end = nl
+        if (end > start && combined[end - 1] === 13) end--
+        indexLine(combined.subarray(start, end))
+        start = nl + 1
+      }
+      leftover = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
+    }
+    if (leftover.length) indexLine(leftover)
+  }
+
+  await scanFile(workMenusPath, (head) => {
+    const idM = /"anilistId":(\d+)/.exec(head)
+    return idM ? `w:${idM[1]}` : null
+  })
+  await scanFile(answersPath, (head) => {
+    const idM = /"anilistId":(\d+)/.exec(head)
+    const epM = /"episode":(\d+)/.exec(head)
+    return (idM && epM) ? `a:${idM[1]}:${epM[1]}` : null
+  })
+
+  const keys = Object.keys(map)
+  const tmp = `${indexPath}.tmp.${process.pid}`
+  fs.mkdirSync(path.dirname(indexPath), { recursive: true })
+  fs.writeFileSync(tmp, JSON.stringify(map))
+  replaceFile(tmp, indexPath)
+  return { hashesIndexed: keys.length }
+}
+
+/**
+ * Scan `episode-answers.jsonl` (and optionally `work-menus.jsonl`) in one streaming pass and write
+ * the top `limit` most recently uploaded `(anilistId, episode)` entries: `[[anilistId, episode, uploadedMs], ...]`.
+ */
+export async function buildRecentIndex (answersPath, workMenusPath, indexPath, { limit = 1500 } = {}) {
+  const bestByKey = new Map()
+  const maxAllowedMs = Date.now() + 6 * 3600_000
+  const reUp = /"uploaded":"(\d{4}-\d{2}-\d{2}T[^"]+)"/g
+
+  const scanFile = async (filePath, isWorkMenu) => {
+    if (!filePath || !fs.existsSync(filePath)) return
+    let leftover = Buffer.alloc(0)
+    const indexLine = (lineBuf) => {
+      if (!lineBuf.length) return
+      const head = lineBuf.subarray(0, Math.min(256, lineBuf.length)).toString('utf8')
+      const idM = /"anilistId":(\d+)/.exec(head)
+      if (!idM) return
+      const aid = Number(idM[1])
+      if (!Number.isSafeInteger(aid) || aid <= 0) return
+      let ep = 1
+      if (!isWorkMenu) {
+        const epM = /"episode":(\d+)/.exec(head)
+        if (!epM) return
+        ep = Number(epM[1])
+        if (!Number.isSafeInteger(ep) || ep <= 0) return
+      }
+      const text = lineBuf.toString('utf8')
+      reUp.lastIndex = 0
+      let bestIso = ''
+      let m
+      while ((m = reUp.exec(text)) !== null) {
+        if (m[1] > bestIso) bestIso = m[1]
+      }
+      if (!bestIso) return
+      const ms = Date.parse(bestIso)
+      if (!Number.isFinite(ms) || ms <= 0 || ms > maxAllowedMs) return
+      const k = `${aid}:${ep}`
+      const prev = bestByKey.get(k)
+      if (!prev || ms > prev[2]) bestByKey.set(k, [aid, ep, ms])
+    }
+    for await (const chunk of fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+      const combined = leftover.length ? Buffer.concat([leftover, chunk]) : chunk
+      let start = 0
+      while (true) {
+        const nl = combined.indexOf(10, start)
+        if (nl < 0) break
+        let end = nl
+        if (end > start && combined[end - 1] === 13) end--
+        indexLine(combined.subarray(start, end))
+        start = nl + 1
+      }
+      leftover = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0)
+    }
+    if (leftover.length) indexLine(leftover)
+  }
+
+  await scanFile(answersPath, false)
+  if (workMenusPath) await scanFile(workMenusPath, true)
+
+  const sorted = [...bestByKey.values()].sort((a, b) => (b[2] - a[2]) || (b[1] - a[1]) || (b[0] - a[0]))
+  const out = sorted.slice(0, Math.max(1, limit))
+  const tmp = `${indexPath}.tmp.${process.pid}`
+  fs.mkdirSync(path.dirname(indexPath), { recursive: true })
+  fs.writeFileSync(tmp, JSON.stringify(out))
+  replaceFile(tmp, indexPath)
+  return { recentIndexed: out.length, totalDated: bestByKey.size }
+}
+
+/**
  * Download, verify, extract, and index the sanitized seed snapshot into `seedDir`.
  */
 /** Where a process unpacks a seed: `pnpm run seed` beside a running server has its own. */
@@ -346,6 +479,16 @@ async function importSeedFiles ({
     const wmIdx = await buildWorkMenusIndex(nextFile(WORK_MENUS_REL), path.join(next, 'work-menus.idx.json'))
     workMenusIndexed = wmIdx.worksIndexed
   }
+  const btihIdx = await buildBtihIndex(
+    nextFile(ANSWERS_REL),
+    extracted.includes(WORK_MENUS_REL) ? nextFile(WORK_MENUS_REL) : '',
+    path.join(next, BTIH_IDX_REL)
+  )
+  const recentIdx = await buildRecentIndex(
+    nextFile(ANSWERS_REL),
+    extracted.includes(WORK_MENUS_REL) ? nextFile(WORK_MENUS_REL) : '',
+    path.join(next, RECENT_IDX_REL)
+  )
   const meta = {
     seedUrl,
     sha256,
@@ -354,12 +497,14 @@ async function importSeedFiles ({
     importedAt: new Date().toISOString(),
     elapsedSec: Math.round((Date.now() - t0) / 1000),
     ...(workMenusIndexed ? { workMenusIndexed } : {}),
+    ...(btihIdx.hashesIndexed ? { hashesIndexed: btihIdx.hashesIndexed } : {}),
+    ...(recentIdx.recentIndexed ? { recentIndexed: recentIdx.recentIndexed } : {}),
     ...idx
   }
   await beforeSwap?.()
   // Without its index a seed is not opened: whatever stops this between two files, the next start imports again. The old files are only moved
   // aside until the new ones stand, also where another process has them open (Windows replaces no open file)
-  const files = [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), 'answers.idx.json']
+  const files = [...extracted, ...(workMenusIndexed ? ['work-menus.idx.json'] : []), BTIH_IDX_REL, RECENT_IDX_REL, 'answers.idx.json']
   const moved = []
   const placed = []
   // Written down first: which of them the old seed did not have, for the case that this process does not live to the end
@@ -374,7 +519,7 @@ async function importSeedFiles ({
     }
   }
   try {
-    for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ...files])) {
+    for (const rel of new Set(['seed-meta.json', 'answers.idx.json', 'work-menus.idx.json', BTIH_IDX_REL, BONUSES_REL, WORK_MENUS_REL, ...files])) {
       const to = path.join(dir, ...rel.split('/'))
       if (!fs.existsSync(to)) continue
       fs.renameSync(to, `${to}.old`)
@@ -438,7 +583,7 @@ function isForeignSeedRow (row) {
   return FOREIGN_SEED_HOSTS.has(h)
 }
 
-function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrder = false } = {}) {
+function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrder = false, episode = null } = {}) {
   const hash = String(row?.btih || row?.hash || '').toLowerCase()
   const validHash = HEX40.test(hash) ? hash : ''
   const title = String(row?.name || row?.title || '')
@@ -463,7 +608,7 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
       ? String(row?.nzbUrl || row?.link || synthesizedAtNzbUrl || '')
       : (row?.link || (validHash ? `magnet:?xt=urn:btih:${validHash}&dn=${encodeURIComponent(title)}${row?.webSeedUrl ? `&ws=${encodeURIComponent(row.webSeedUrl)}` : ''}` : ''))
   const link = kind === 'torrent' ? appendTrackers(rawLink, trackers) : rawLink
-  const group = String(row?.group || /^\[([^\]]+)\]/.exec(title)?.[1] || '')
+  const group = String(row?.group || extractGroupPure(title) || '')
   const seeders = Number.isSafeInteger(row?.seeders) ? row.seeders : null
   const downloads = Number.isSafeInteger(row?.downloads) ? row.downloads : null
   const size = Number(row?.size) > 0 ? Number(row.size) : null
@@ -482,6 +627,23 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
   const rawDisc = row?.rawDisc === true
   const externalPlayerOnly = row?.externalPlayerOnly === true || rawDisc
   const externalPlayerReason = externalPlayerOnly ? (row?.externalPlayerReason || (rawDisc ? 'raw_disc' : 'external_player_only')) : null
+  const selectedFiles = Array.isArray(row?.selectedFiles)
+    ? row.selectedFiles
+      .filter((f) => f && Number.isInteger(Number(f.index)) && Number(f.index) >= 0 && typeof f.path === 'string' && f.path)
+      .map((f) => ({ index: Number(f.index), path: f.path }))
+    : []
+  const targetFile = typeof row?.targetFile === 'string' && row.targetFile ? row.targetFile : ''
+  const wantedEpisode = Number.isInteger(Number(episode)) && Number(episode) > 0
+    ? Number(episode)
+    : (Number.isInteger(Number(row?.episodeNumber)) && Number(row.episodeNumber) > 0 ? Number(row.episodeNumber) : null)
+
+  const episodesCovered = Number.isFinite(Number(row?.episodesCovered)) && Number(row.episodesCovered) > 0 ? Number(row.episodesCovered) : 1
+  const isBatch = typeof row?.isBatch === 'boolean' ? row.isBatch : episodesCovered > 1
+
+  const isVerifiedSelectedFiles = selectedFiles.length > 0 &&
+    !row?.possibleReason &&
+    row?.bucket !== 'possible' &&
+    (row?.fromMenu !== true || row?.selectedFilesVerified === true)
 
   return {
     key,
@@ -494,10 +656,22 @@ function seedRowToRankRow (row, idx, winnerHash, trackers = [], { trustBakedOrde
     nzbUrl: String(row?.nzbUrl || ''),
     ...(row?.webSeedUrl ? { webSeedUrl: String(row.webSeedUrl) } : {}),
     ...(row?.externalUrl ? { externalUrl: String(row.externalUrl) } : {}),
+    ...(selectedFiles.length
+      ? {
+          selectedFiles,
+          delivery: {
+            ...(isVerifiedSelectedFiles ? { verdict: 'verified' } : {}),
+            selectedFiles,
+            ...(wantedEpisode != null ? { wantedEpisodes: [wantedEpisode] } : {})
+          }
+        }
+      : {}),
+    ...(targetFile ? { targetFile } : {}),
     pageUrl,
     host,
     size,
-    episodesCovered: Number.isFinite(Number(row?.episodesCovered)) && Number(row.episodesCovered) > 0 ? Number(row.episodesCovered) : 1,
+    isBatch,
+    episodesCovered,
     seeders,
     downloads,
     uploaded,
@@ -593,7 +767,7 @@ function putBackMoved (dir) {
   undoKilledBuild(dir)
   const { added, running } = swapOf(dir)
   if (running) return
-  const all = ['work-menus.idx.json', BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
+  const all = ['work-menus.idx.json', BTIH_IDX_REL, RECENT_IDX_REL, BONUSES_REL, WORK_MENUS_REL, ANSWERS_REL, 'answers.idx.json', 'seed-meta.json'].map((rel) => path.join(dir, ...rel.split('/')))
   const meta = all[all.length - 1]
   if (fs.existsSync(meta)) {
     for (const f of [...all.map((f) => `${f}.old`), path.join(dir, ADDED_REL)]) try { fs.rmSync(f, { force: true }) } catch {} // open in another process: next time. (A file the new seed has none of does not come back)
@@ -619,6 +793,10 @@ export function openSeedStore (seedDir) {
   const answersFile = path.join(dir, ...ANSWERS_REL.split('/'))
   const workMenusIndexFile = path.join(dir, 'work-menus.idx.json')
   const workMenusFile = path.join(dir, WORK_MENUS_REL)
+  const episodeMenusIndexFile = path.join(dir, 'episode-menus.idx.json')
+  const episodeMenusFile = path.join(dir, EPISODE_MENUS_REL)
+  const btihIndexFile = path.join(dir, BTIH_IDX_REL)
+  const recentIndexFile = path.join(dir, RECENT_IDX_REL)
   const metaFile = path.join(dir, 'seed-meta.json')
   const bonusesFile = path.join(dir, BONUSES_REL)
 
@@ -626,6 +804,12 @@ export function openSeedStore (seedDir) {
   let fd = null
   let workMenusIndex = null
   let workMenusFd = null
+  let episodeMenusIndex = null
+  let episodeMenusFd = null
+  let btihIndex = null
+  let btihBuildPromise = null
+  let recentEntries = null
+  let recentBuildPromise = null
   let meta = null
   let bonusesMap = null
 
@@ -647,6 +831,32 @@ export function openSeedStore (seedDir) {
         } catch {
           workMenusIndex = null
           if (workMenusFd != null) { try { fs.closeSync(workMenusFd) } catch {} workMenusFd = null }
+        }
+      }
+      if (fs.existsSync(episodeMenusIndexFile) && fs.existsSync(episodeMenusFile)) {
+        try {
+          const emParsed = JSON.parse(fs.readFileSync(episodeMenusIndexFile, 'utf8'))
+          episodeMenusIndex = new Map(Object.entries(emParsed))
+          episodeMenusFd = fs.openSync(episodeMenusFile, 'r')
+        } catch {
+          episodeMenusIndex = null
+          if (episodeMenusFd != null) { try { fs.closeSync(episodeMenusFd) } catch {} episodeMenusFd = null }
+        }
+      }
+      if (fs.existsSync(btihIndexFile)) {
+        try {
+          const bParsed = JSON.parse(fs.readFileSync(btihIndexFile, 'utf8'))
+          btihIndex = new Map(Object.entries(bParsed))
+        } catch {
+          btihIndex = null
+        }
+      }
+      if (fs.existsSync(recentIndexFile)) {
+        try {
+          const rParsed = JSON.parse(fs.readFileSync(recentIndexFile, 'utf8'))
+          recentEntries = Array.isArray(rParsed) ? rParsed : null
+        } catch {
+          recentEntries = null
         }
       }
       if (fs.existsSync(metaFile)) meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
@@ -674,9 +884,133 @@ export function openSeedStore (seedDir) {
       try { fs.closeSync(workMenusFd) } catch {}
       workMenusFd = null
     }
+    if (episodeMenusFd != null) {
+      try { fs.closeSync(episodeMenusFd) } catch {}
+      episodeMenusFd = null
+    }
     index = null
     workMenusIndex = null
+    episodeMenusIndex = null
+    btihIndex = null
+    recentEntries = null
     bonusesMap = null
+  }
+
+  function extractResolution (terms, title) {
+    if (Array.isArray(terms)) {
+      const resTerm = terms.find((t) => t?.kind === 'resolution' && t?.text)
+      if (resTerm) return String(resTerm.text)
+    }
+    const m = /\b(2160p|1080p|720p|540p|480p|4k)\b/i.exec(String(title || ''))
+    return m ? m[1].toLowerCase() : null
+  }
+
+  async function ensureBtihIndex () {
+    if (!index || fd == null || btihIndex) return btihIndex ? btihIndex.size : 0
+    if (btihBuildPromise) return btihBuildPromise
+    btihBuildPromise = (async () => {
+      try {
+        if (!fs.existsSync(answersFile)) return 0
+        await buildBtihIndex(
+          answersFile,
+          fs.existsSync(workMenusFile) ? workMenusFile : '',
+          btihIndexFile
+        )
+        if (index && fd != null && fs.existsSync(btihIndexFile)) {
+          const bParsed = JSON.parse(fs.readFileSync(btihIndexFile, 'utf8'))
+          btihIndex = new Map(Object.entries(bParsed))
+          return btihIndex.size
+        }
+        return 0
+      } finally {
+        btihBuildPromise = null
+      }
+    })()
+    return btihBuildPromise
+  }
+
+  async function ensureRecentIndex () {
+    if (!index || fd == null || recentEntries) return recentEntries ? recentEntries.length : 0
+    if (recentBuildPromise) return recentBuildPromise
+    recentBuildPromise = (async () => {
+      try {
+        if (!fs.existsSync(answersFile)) return 0
+        await buildRecentIndex(
+          answersFile,
+          fs.existsSync(workMenusFile) ? workMenusFile : '',
+          recentIndexFile
+        )
+        if (index && fd != null && fs.existsSync(recentIndexFile)) {
+          const rParsed = JSON.parse(fs.readFileSync(recentIndexFile, 'utf8'))
+          recentEntries = Array.isArray(rParsed) ? rParsed : null
+          return recentEntries ? recentEntries.length : 0
+        }
+        return 0
+      } finally {
+        recentBuildPromise = null
+      }
+    })()
+    return recentBuildPromise
+  }
+
+  function lookupReleaseByHash (btih) {
+    if (!btihIndex) return null
+    const h = String(btih || '').trim().toLowerCase()
+    if (!HEX40.test(h)) return null
+    const ref = btihIndex.get(h)
+    if (!ref) return null
+    const toInfo = (row, anilistId, fallbackEp, totalWorkEps) => {
+      const name = String(row.name || row.title || '')
+      const displayName = String(row.displayName || name)
+      const group = String(row.group || /^\[([^\]]+)\]/.exec(name)?.[1] || '')
+      const isBatch = Boolean(row.isBatch || Number(row.episodesCovered) > 1)
+      const epNum = Number.isSafeInteger(Number(row.episodeNumber)) && Number(row.episodeNumber) > 0
+        ? Number(row.episodeNumber)
+        : (isBatch ? null : (Number.isSafeInteger(fallbackEp) && fallbackEp > 0 ? fallbackEp : null))
+      return {
+        btih: h,
+        anilistId: Number(anilistId),
+        episode: epNum,
+        episodesCovered: Number(row.episodesCovered) > 0 ? Number(row.episodesCovered) : (isBatch ? (Number(totalWorkEps) || null) : 1),
+        isBatch,
+        name,
+        displayName,
+        group,
+        resolution: extractResolution(row.terms, name),
+        nyaa: Number(row.nyaa) > 0 ? Number(row.nyaa) : null,
+        size: Number(row.size) > 0 ? Number(row.size) : null,
+        seadex: Boolean(row.seadex || row.seadexBest),
+        source: 'seed'
+      }
+    }
+    if (ref.startsWith('w:')) {
+      const id = Number(ref.slice(2))
+      const menu = readWorkMenu(id)
+      if (!menu?.sections) return null
+      for (const bucket of ['recommended', 'foreign', 'unseeded', 'usenet', 'external', 'possible']) {
+        const list = menu.sections[bucket]
+        if (!Array.isArray(list)) continue
+        for (const r of list) {
+          if (String(r?.btih || r?.hash || '').toLowerCase() === h) {
+            return toInfo(r, id, 1, menu.episodes)
+          }
+        }
+      }
+      return null
+    }
+    if (ref.startsWith('a:')) {
+      const segs = ref.slice(2).split(':')
+      const id = Number(segs[0])
+      const ep = Number(segs[1])
+      const rec = readRawRecord(id, ep)
+      if (!rec) return null
+      for (const r of [...(Array.isArray(rec.rows) ? rec.rows : []), ...(Array.isArray(rec.possible) ? rec.possible : [])]) {
+        if (String(r?.btih || r?.hash || '').toLowerCase() === h) {
+          return toInfo(r, id, ep, null)
+        }
+      }
+    }
+    return null
   }
 
   function getBonuses (anilistId) {
@@ -708,6 +1042,22 @@ export function openSeedStore (seedDir) {
     if (!(length > 0)) return null
     const buf = Buffer.allocUnsafe(length)
     const n = fs.readSync(workMenusFd, buf, 0, length, offset)
+    if (n !== length) return null
+    try {
+      return JSON.parse(buf.toString('utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  function readEpisodeMenu (anilistId, episode) {
+    if (!episodeMenusIndex || episodeMenusFd == null) return null
+    const loc = episodeMenusIndex.get(`${Number(anilistId)}:${Number(episode)}`)
+    if (!loc) return null
+    const [offset, length] = loc
+    if (!(length > 0)) return null
+    const buf = Buffer.allocUnsafe(length)
+    const n = fs.readSync(episodeMenusFd, buf, 0, length, offset)
     if (n !== length) return null
     try {
       return JSON.parse(buf.toString('utf8'))
@@ -752,9 +1102,10 @@ export function openSeedStore (seedDir) {
     const rec = readRawRecord(anilistId, episode)
     const menu = readWorkMenu(anilistId)
     const ep = Number(episode) || 1
+    const epMenu = ep > 1 ? readEpisodeMenu(anilistId, ep) : null
     // When episode-answers.jsonl has no entry for `ep`, allow work-menus.jsonl to answer if ep === 1 or ep <= work.episodes
     const menuEligible = menu && (ep === 1 || (Number(menu.episodes) > 0 && ep <= Number(menu.episodes)))
-    if (!rec && !menuEligible) return null
+    if (!rec && !menuEligible && !epMenu) return null
 
     const baseRows = Array.isArray(rec?.rows) ? rec.rows : []
     const pickRanked = Array.isArray(rec?.answer?.pick?.ranked) ? rec.answer.pick.ranked : []
@@ -870,7 +1221,11 @@ function isNzbOnlySeedRow (r) {
 
     // Releases whose name does not confirm the work (the seed keeps them apart from its answers)
     const possibleRows = Array.isArray(rec?.possible) ? rec.possible : []
-    if (!baseRows.length && !pickRanked.length && !menuTotalCount && !possibleRows.length) return null
+    const epMenuSections = epMenu?.sections && typeof epMenu.sections === 'object' ? epMenu.sections : null
+    const epMenuCount = epMenuSections
+      ? Object.values(epMenuSections).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0)
+      : 0
+    if (!baseRows.length && !pickRanked.length && !menuTotalCount && !possibleRows.length && !epMenuCount) return null
 
     const rowDedupeKey = (r) => {
       const h = String(r?.btih || r?.hash || '').toLowerCase()
@@ -978,6 +1333,11 @@ function isNzbOnlySeedRow (r) {
         if (normalizedRaw.receipt && raw === baseRows[0] && ep > 1 && existing.wasSingle && existing.bucket === 'recommended') lead(existing)
         // Hydrate delivery/metadata fields without clobbering baked ladder bucket/order/crown/seeders!
         if (!existing.file && normalizedRaw.file) existing.file = normalizedRaw.file
+        if (Array.isArray(normalizedRaw.selectedFiles) && normalizedRaw.selectedFiles.length) {
+          existing.selectedFiles = normalizedRaw.selectedFiles
+          if (!normalizedRaw.possibleReason && existing.bucket !== 'possible') existing.selectedFilesVerified = true
+        }
+        if (normalizedRaw.targetFile) existing.targetFile = normalizedRaw.targetFile
         if (!existing.webSeedUrl && normalizedRaw.webSeedUrl) existing.webSeedUrl = normalizedRaw.webSeedUrl
         if (!existing.nzbUrl && normalizedRaw.nzbUrl) existing.nzbUrl = normalizedRaw.nzbUrl
         if (!existing.pageUrl && normalizedRaw.pageUrl) existing.pageUrl = normalizedRaw.pageUrl
@@ -1012,6 +1372,17 @@ function isNzbOnlySeedRow (r) {
       mergeEpisodeRow(r, { preferFront: !menuBucketRows || ep > 1 })
     }
     leadProved()
+    // Merge recovered per-episode multi-release menu (`episode-menus.jsonl`) alongside winner + batches!
+    if (epMenuSections) {
+      for (const bName of ['recommended', 'foreign', 'usenet', 'unseeded', 'possible']) {
+        const arr = epMenuSections[bName]
+        if (!Array.isArray(arr) || !arr.length) continue
+        for (const r of arr) {
+          if (!r || isBlockedAdultRow(r)) continue
+          mergeEpisodeRow({ ...r, bucket: r.bucket || bName })
+        }
+      }
+    }
     for (const r of pickRanked) {
       if (!r) continue
       const h = String(r.hash || r.btih || '').toLowerCase()
@@ -1037,7 +1408,7 @@ function isNzbOnlySeedRow (r) {
 
     const winnerHash = String(rec?.answer?.pick?.winner?.hash || '').toLowerCase()
     const trustBakedOrder = Boolean(menuBucketRows && ep === 1)
-    const mapBucket = (arr) => arr.map((r, i) => seedRowToRankRow(r, i, winnerHash, trackers, { trustBakedOrder }))
+    const mapBucket = (arr) => arr.map((r, i) => seedRowToRankRow(r, i, winnerHash, trackers, { trustBakedOrder, episode: ep }))
 
     const recommendedRaw = mapBucket(bucketLists.recommended)
     const foreign = mapBucket(bucketLists.foreign)
@@ -1088,10 +1459,25 @@ function isNzbOnlySeedRow (r) {
     }
 
     const raw = [...recommended, ...usenet, ...external, ...foreign, ...unseeded, ...possible]
-    const autoplayRow = recommended[0] || foreign[0] || null
+    for (const r of raw) {
+      const paths = []
+      if (Array.isArray(r.dangerousFiles)) paths.push(...r.dangerousFiles)
+      if (Array.isArray(r.selectedFiles)) {
+        for (const f of r.selectedFiles) paths.push(typeof f === 'string' ? f : (f?.path || f?.name || ''))
+      }
+      if (r.file) paths.push(String(r.file))
+      if (r.title && isDangerousTorrentFileName(r.title)) paths.push(String(r.title))
+      r.dangerousFiles = [...new Set(findDangerousTorrentFiles(paths))]
+    }
+    const autoplayRow = recommended.find((r) => !r.dangerousFiles?.length) || recommended[0] || foreign[0] || null
+    const hasBatchMenu = Boolean(menuBucketRows && (menuBucketRows.recommended.length > 0 || menuBucketRows.usenet.length > 0))
+    const hasBatchRecommended = recommended.some((r) => r.isBatch === true || Number(r.episodesCovered) > 1)
+    const hasEpMenu = Boolean(epMenuSections && ((epMenuSections.recommended?.length || 0) > 0 || (epMenuSections.usenet?.length || 0) > 0))
+    const seedSingleOnly = Boolean(ep > 1 && !hasBatchMenu && !hasBatchRecommended && !hasEpMenu && recommended.length <= 1)
 
     return {
       source: 'seed',
+      ...(seedSingleOnly ? { seedSingleOnly: true } : {}),
       anilistId,
       episode: ep,
       seededAt: rec?.at || meta?.generatedAt || null,
@@ -1119,13 +1505,21 @@ function isNzbOnlySeedRow (r) {
     get ready () { return !!(index && fd != null) },
     get count () { return index ? index.size : 0 },
     get workMenusCount () { return workMenusIndex ? workMenusIndex.size : 0 },
+    get episodeMenusCount () { return episodeMenusIndex ? episodeMenusIndex.size : 0 },
+    get hashesCount () { return btihIndex ? btihIndex.size : 0 },
+    get recentCount () { return recentEntries ? recentEntries.length : 0 },
+    get recentEntries () { return recentEntries || [] },
     get meta () { return meta },
     get bonusesCount () { return bonusesMap ? Object.keys(bonusesMap).length : 0 },
     reload: load,
     close,
     readRawRecord,
     readWorkMenu,
+    readEpisodeMenu,
     getBonuses,
+    ensureBtihIndex,
+    ensureRecentIndex,
+    lookupReleaseByHash,
     getRankPayload
   }
 }

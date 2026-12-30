@@ -2,10 +2,26 @@
  * Pure-JS Anitomy-compatible anime release filename parser for the standalone Node pre-builder server
  * (used when the Emscripten WASM `anitomyscript` binary is not loaded).
  */
+import { inferUnbracketedReleaseGroup, isWeakReleaseGroup } from './matcher/common/modules/anime/anitomyGroup.js'
+
+const SCENE_SUFFIX_GROUP_RE = /\b(?:H\.?26[45]|x26[45]|HEVC|AV1|AVC)-([A-Za-z0-9][A-Za-z0-9._&!+]{1,28})(?=$|[\s(\[])/i
+
+export function extractGroupPure (input) {
+  const s = String(input || '')
+  const lead = /^\[([^\]]+)\]/.exec(s)?.[1]?.trim() || ''
+  if (lead && !isWeakReleaseGroup(lead, s)) return lead
+  const known = inferUnbracketedReleaseGroup(s)
+  if (known) return known
+  const scene = SCENE_SUFFIX_GROUP_RE.exec(s)?.[1]?.trim() || ''
+  if (scene && !isWeakReleaseGroup(scene, s)) return scene
+  return lead
+}
+
 export function parseTitlePure (input) {
   const s = String(input || '')
-  const group = /^\[([^\]]+)\]/.exec(s)?.[1]?.trim() || ''
-  const rest = group ? s.replace(/^\[[^\]]+\]\s*/, '') : s
+  const leadBracket = /^\[([^\]]+)\]/.exec(s)?.[1]?.trim() || ''
+  const group = extractGroupPure(s)
+  const rest = leadBracket ? s.replace(/^\[[^\]]+\]\s*/, '') : s
   const extMatch = /\.([a-z0-9]{2,4})$/i.exec(rest)
   const file_extension = extMatch?.[1] || ''
   const stem = extMatch ? rest.slice(0, -extMatch[0].length) : rest

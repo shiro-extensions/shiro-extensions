@@ -10,6 +10,7 @@
 import { manifestInspection } from './matcher/common/modules/seasonal/grab/candidateInspection.js'
 import { modalPackSpan } from './matcher/common/modules/seasonal/grab/modalView.js'
 import { aliveRank } from './matcher/common/modules/seasonal/grab/rankCandidates.js'
+import { findDangerousTorrentFiles, dangerousTorrentFileIndexes } from './matcher/common/modules/torrentSafety.js'
 
 const HEX40 = /^[0-9a-f]{40}$/i
 const VIEW_URL_RX = /^(https?:\/\/[^/\s]+\/view\/(\d+))(?:[/?#].*)?$/i
@@ -251,6 +252,9 @@ export async function verifyUnprovenPacksWithViewFiles (sortedResults, target, m
     }
     if (fetched.state !== 'list' || !fetched.files?.length) continue
 
+    const dangerousFiles = findDangerousTorrentFiles(fetched.files)
+    const dangerousIdxSet = new Set(dangerousTorrentFileIndexes(fetched.files))
+
     try {
       const manifest = buildViewManifest(row, fetched)
       const candidate = {
@@ -261,7 +265,19 @@ export async function verifyUnprovenPacksWithViewFiles (sortedResults, target, m
       }
       const inspection = manifestInspection(candidate, target, manifest, { matchedEpisode: Number(episode) || 1 })
       const verdict = inspection?.verification?.verdict
-      const selIdx = inspection?.delivery?.selectedFileIndexes || []
+      const safetyVerdict = inspection?.verification?.torrentSafety?.verdict
+      if (safetyVerdict === 'rejected' || (dangerousFiles.length > 0 && dangerousIdxSet.size >= fetched.files.length)) {
+        demotedPossible.push({
+          ...row,
+          dangerousFiles,
+          possibleMatch: true,
+          rejectReason: 'unsafe_torrent',
+          uncertainties: dangerousFiles
+        })
+        byIdx.set(idx, { action: 'demote' })
+        continue
+      }
+      const selIdx = (inspection?.delivery?.selectedFileIndexes || []).filter((fi) => !dangerousIdxSet.has(fi))
       if (verdict === 'verified' && selIdx.length) {
         const selectedFiles = selIdx
           .map((fi) => manifest.files[fi])
@@ -273,6 +289,7 @@ export async function verifyUnprovenPacksWithViewFiles (sortedResults, target, m
             action: 'verify',
             row: {
               ...row,
+              dangerousFiles,
               file: selectedFiles[0].path,
               selectedFiles,
               proof: 'view_files'
@@ -285,14 +302,20 @@ export async function verifyUnprovenPacksWithViewFiles (sortedResults, target, m
       if (verdict === 'contradicted' && !fetched.partial) {
         demotedPossible.push({
           ...row,
+          dangerousFiles,
           possibleMatch: true,
           rejectReason: 'files_contradicted',
           uncertainties: inspection?.verification?.conflicts || []
         })
         byIdx.set(idx, { action: 'demote' })
+      } else if (dangerousFiles.length) {
+        byIdx.set(idx, { action: 'verify', row: { ...row, dangerousFiles } })
       }
     } catch {
       // Never fail a ranking pass if manifest inspection throws on malformed titles.
+      if (dangerousFiles.length) {
+        byIdx.set(idx, { action: 'verify', row: { ...row, dangerousFiles } })
+      }
     }
   }
 

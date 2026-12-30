@@ -184,10 +184,13 @@ export function parseFeedXml (xml, sourceUrl = '', sourceId = '', { isNewznab = 
       ? nzbUrl
       : (magnetAttr || (infoHash ? `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(title)}` : (torrentEnc || linkTag)))
     const size = parseByteSize(attrs.get('size') || tagText(block, 'size') || tagText(block, 'nyaa:size') || encLen)
-    const seeders = kind === 'nzb' ? null : intOrNull(attrs.get('seeders') ?? tagText(block, 'nyaa:seeders'))
+    const pubDate = tagText(block, 'pubDate') || tagText(block, 'torrent:pubDate') || ''
+    const rawSeeders = kind === 'nzb' ? null : intOrNull(attrs.get('seeders') ?? tagText(block, 'nyaa:seeders'))
+    const pubMs = pubDate ? Date.parse(pubDate) : NaN
+    const isFreshUploadZero = rawSeeders === 0 && Number.isFinite(pubMs) && (Date.now() - pubMs) >= -5 * 60_000 && (Date.now() - pubMs) < 15 * 60_000
+    const seeders = isFreshUploadZero ? null : rawSeeders
     const leechers = kind === 'nzb' ? null : intOrNull(attrs.get('leechers') ?? attrs.get('peers') ?? tagText(block, 'nyaa:leechers'))
     const downloads = intOrNull(attrs.get('grabs') ?? tagText(block, 'nyaa:downloads'))
-    const pubDate = tagText(block, 'pubDate') || tagText(block, 'torrent:pubDate') || ''
     const trustedRaw = (attrs.get('trusted') || tagText(block, 'nyaa:trusted') || '').toLowerCase()
     const remakeRaw = (attrs.get('remake') || tagText(block, 'nyaa:remake') || '').toLowerCase()
     const rawCat = tagText(block, 'nyaa:categoryId') || attrs.get('category') || ''

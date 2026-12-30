@@ -16,10 +16,12 @@ import { formatScoreBreakdown, sortEngineFromSettings } from './matcher/common/m
 import { displayCardType, viewRowKey, releaseCopyKey, modalPackSpan, releaseHostLabel } from './matcher/common/modules/seasonal/grab/modalView.js'
 import { possiblyInaccurateBadge, possiblyInaccurateWhy, possiblyInaccurateTone, STALE_REASON } from './matcher/common/modules/seasonal/grab/possiblyInaccurate.js'
 import { statedReleaseLanguage, LANGUAGE_LABELS } from './matcher/common/modules/anime/releaseLanguage.js'
+import { inferUnbracketedReleaseGroup, isWeakReleaseGroup } from './matcher/common/modules/anime/anitomyGroup.js'
 import { groupCategory } from './matcher/common/modules/seasonal/grab/knownGroup.js'
 import { isDubOnlyRelease } from './matcher/common/modules/seasonal/grab/viewingFactors.js'
 import { classifyExternalPlayerRelease, isLegacyExternalVideoPath } from './matcher/common/modules/seasonal/grab/releaseQuality.js'
 import { aliveRank } from './matcher/common/modules/seasonal/grab/rankCandidates.js'
+import { findDangerousTorrentFiles, isDangerousTorrentFileName } from './matcher/common/modules/torrentSafety.js'
 import { setWorkerViewerSettings } from './shims/seasonalSettings.js'
 import {
   resolveManifestHosts,
@@ -45,6 +47,35 @@ function trustedByOf (row) {
 function isAdultRow (r) {
   return String(r?.host || '').toLowerCase() === 'sukebei' ||
     /sukebei\.nyaa\.si/i.test(String(r?.link || r?.nyaaUrl || r?.guid || ''))
+}
+
+function collectRowDangerousFiles (r) {
+  const hits = new Set()
+  if (Array.isArray(r?.dangerousFiles)) {
+    for (const d of r.dangerousFiles) {
+      const s = String(d || '').trim()
+      if (s) hits.add(s)
+    }
+  }
+  const paths = []
+  if (Array.isArray(r?.files)) {
+    for (const f of r.files) {
+      const p = typeof f === 'string' ? f : (f?.path || f?.name || '')
+      if (p) paths.push(p)
+    }
+  }
+  if (Array.isArray(r?.selectedFiles)) {
+    for (const f of r.selectedFiles) {
+      const p = typeof f === 'string' ? f : (f?.path || f?.name || '')
+      if (p) paths.push(p)
+    }
+  }
+  if (r?.file) paths.push(String(r.file))
+  for (const t of [r?.rawTitle, r?.title]) {
+    if (t && isDangerousTorrentFileName(t)) paths.push(String(t))
+  }
+  for (const d of findDangerousTorrentFiles(paths)) hits.add(d)
+  return [...hits]
 }
 
 function statedRangeHolds (row, episode) {
@@ -224,6 +255,7 @@ async function formatRankRow (r, ctx) {
     seadexBest: r.seadexBest === true,
     trusted: r.trusted === true,
     trustedBy: trustedByOf(r),
+    dangerousFiles: collectRowDangerousFiles(r),
     fansub: !!facts.isFansub,
     remake: r.remake === true,
     rawDisc: r.rawDisc === true,
@@ -237,8 +269,15 @@ async function formatRankRow (r, ctx) {
     lastSeenAt: r.lastSeenAt || null,
     staleReason: r.possibleMatch && r.rejectReason === STALE_REASON ? (r.staleReason || null) : null,
     proof: r.proof || null,
-    ...(r.file ? { file: r.file } : {}),
-    ...(Array.isArray(r.selectedFiles) && r.selectedFiles.length ? { selectedFiles: r.selectedFiles } : {}),
+    ...(r.file && !isDangerousTorrentFileName(r.file) ? { file: r.file } : {}),
+    ...(Array.isArray(r.selectedFiles) && r.selectedFiles.length
+      ? {
+          selectedFiles: r.selectedFiles.filter((f) => {
+            const p = typeof f === 'string' ? f : (f?.path || f?.name || '')
+            return !isDangerousTorrentFileName(p)
+          })
+        }
+      : {}),
     verifiedUnmeasured: !!r.verifiedUnmeasured,
     usenetUnconfigured: !!r.usenetUnconfigured,
     language: { foreign: !!r.fallbackLanguage, label: r.languageLabel || null },
@@ -588,9 +627,10 @@ export async function matchCandidatesLocally (query, candidates, {
 
   const annotated = (candidates || []).map((item) => {
     if (!item) return item
-    const withUrl = !item.nyaaUrl && item.pageUrl && /\/view\/\d+/i.test(String(item.pageUrl))
-      ? { ...item, nyaaUrl: item.pageUrl }
-      : item
+    const base = item.rawTitle ? item : { ...item, rawTitle: String(item.title || '') }
+    const withUrl = !base.nyaaUrl && base.pageUrl && /\/view\/\d+/i.test(String(base.pageUrl))
+      ? { ...base, nyaaUrl: base.pageUrl }
+      : base
     if (withUrl.fallbackLanguage) return withUrl
     const code = statedReleaseLanguage(withUrl.title, { category: withUrl.category })
     if (!code) return withUrl
@@ -602,8 +642,13 @@ export async function matchCandidatesLocally (query, candidates, {
     logContext: { mediaId: media.id, episode }
   })
 
-  // Preserve AnimeTosho indexer metadata (releaseGroup / videoResolution) that `applyIndexerMetadata` wrote onto `parsed.raw`.
+  // Preserve AnimeTosho indexer metadata (releaseGroup / videoResolution) and original rawTitle across parseSourceResults.
   const indexerOverrides = new WeakMap()
+  const rawTitleByHash = new Map()
+  for (const item of annotated) {
+    const h = String(item?.infoHash || item?.hash || '').toLowerCase()
+    if (h && item?.rawTitle && !rawTitleByHash.has(h)) rawTitleByHash.set(h, String(item.rawTitle))
+  }
   for (const r of judged) {
     const raw = r?.parseObject?.raw
     if (raw && (raw.release_group || raw.video_resolution)) {
@@ -612,6 +657,8 @@ export async function matchCandidatesLocally (query, candidates, {
         video_resolution: raw.video_resolution || ''
       })
     }
+    const h = String(r?.infoHash || r?.hash || '').toLowerCase()
+    if (h && r?.title && !rawTitleByHash.has(h)) rawTitleByHash.set(h, String(r.rawTitle || r.title))
   }
 
   // Exact parity with `anime-release-index/src/live/pipeline.mjs:1945`:
@@ -625,6 +672,8 @@ export async function matchCandidatesLocally (query, candidates, {
       if (ov.release_group && !r.parseObject.release_group) r.parseObject.release_group = ov.release_group
       if (ov.video_resolution && !r.parseObject.video_resolution) r.parseObject.video_resolution = ov.video_resolution
     }
+    const h = String(r?.infoHash || r?.hash || '').toLowerCase()
+    if (!r.rawTitle && h && rawTitleByHash.has(h)) r.rawTitle = rawTitleByHash.get(h)
   }
 
   const sorted = sortModalResults(
@@ -653,9 +702,31 @@ export async function matchCandidatesLocally (query, candidates, {
     }
   }
 
+  // Always-on filename safety screening: never let a disguised executable/script title lead recommended.
+  if (sortedResults.length) {
+    const safeRec = []
+    for (const r of sortedResults) {
+      const titleBad = isDangerousTorrentFileName(r?.rawTitle || r?.title || '') ||
+        (r?.file && !Array.isArray(r?.selectedFiles) && isDangerousTorrentFileName(r.file))
+      if (titleBad) {
+        const hits = collectRowDangerousFiles(r)
+        sortedPossible.unshift({
+          ...r,
+          dangerousFiles: hits,
+          possibleMatch: true,
+          rejectReason: 'unsafe_torrent',
+          uncertainties: hits
+        })
+      } else {
+        safeRec.push(r)
+      }
+    }
+    sortedResults = safeRec
+  }
+
   const workEpisodes = Number(media?.episodes) || null
   const isUnproven = (r) => unprovenPack(r, modalPackSpan(r, media), episode, workEpisodes)
-  const crowns = placeCrowns(sortedResults, isUnproven, (r) => aliveRank(r) > 0)
+  const crowns = placeCrowns(sortedResults.filter((r) => !collectRowDangerousFiles(r).length), isUnproven, (r) => aliveRank(r) > 0)
 
   const engine = sortEngineFromSettings(settings)
   const ctx = {
@@ -694,9 +765,9 @@ export async function matchCandidatesLocally (query, candidates, {
   const raw = [...recommended, ...usenet, ...foreign, ...possible, ...unconfirmed, ...unseeded]
     .filter((r) => r.key && !seenKeys.has(r.key) && seenKeys.add(r.key))
 
-  const autoplayCandidates = sortedResults.filter((r) => !isUnproven(r) && r.kind !== 'nzb' && aliveRank(r) > 0)
+  const autoplayCandidates = sortedResults.filter((r) => !collectRowDangerousFiles(r).length && !isUnproven(r) && r.kind !== 'nzb' && aliveRank(r) > 0)
   const autoplayHit = autoplayCandidates.find((r) => r.type === 'best' || r.type === 'alt') || autoplayCandidates[0] || null
-  const autoplay = autoplayHit ? viewRowKey(autoplayHit) : (recommended.find((r) => r.kind !== 'nzb' && (r.seeders == null || r.seeders > 0))?.key || recommended[0]?.key || null)
+  const autoplay = autoplayHit ? viewRowKey(autoplayHit) : (recommended.find((r) => !r.dangerousFiles?.length && r.kind !== 'nzb' && (r.seeders == null || r.seeders > 0))?.key || recommended.find((r) => !r.dangerousFiles?.length)?.key || recommended[0]?.key || null)
 
   return {
     sections: {
@@ -750,19 +821,28 @@ export async function formatSeededRankPayload (payload, { media = null, episode 
     const externalPlayerReason = externalPlayerOnly
       ? (r.externalPlayerReason || inferredExtReason || (r.rawDisc ? 'raw_disc' : 'external_player_only'))
       : null
+    const rawGroup = String(r.group || r.groupName || '').trim()
+    const inferredGroup = (!isWeakReleaseGroup(rawGroup, rawExtTitle) ? rawGroup : '') ||
+      inferUnbracketedReleaseGroup(rawExtTitle) ||
+      (() => {
+        const m = /\b(?:H\.?26[45]|x26[45]|HEVC|AV1|AVC)-([A-Za-z0-9][A-Za-z0-9._&!+]{1,28})(?=$|[\s(\[])/i.exec(rawExtTitle)
+        return (m && !isWeakReleaseGroup(m[1], rawExtTitle)) ? m[1] : ''
+      })() || rawGroup
     const cardRow = {
       ...r,
+      group: inferredGroup || r.group || '',
       externalPlayerOnly,
       externalPlayerReason,
-      parseObject: { release_group: r.group || r.groupName || '', file_name: r.title || '' }
+      parseObject: { release_group: inferredGroup, file_name: r.title || '' }
     }
     const facts = releaseCardFacts(cardRow, { media: ctx.media, episode: ctx.episode, type: cardType, preferredHit: false })
     const reason = r.possibleReason
       ? { badge: possiblyInaccurateBadge(r.possibleReason), why: possiblyInaccurateWhy(r.possibleReason, null, r), cls: possiblyInaccurateTone(r.possibleReason) }
-      : null
+      : (r.possible && typeof r.possible === 'object' ? r.possible : null)
     const labels = Array.isArray(r.labels) && r.labels.length
       ? r.labels
       : releaseCardLabels(cardRow, facts, { type: cardType, reason, preferredHit: false })
+    const finalGroup = inferredGroup || facts.groupName || ''
     return {
       ...r,
       key: r.key || viewRowKey(r),
@@ -773,8 +853,12 @@ export async function formatSeededRankPayload (payload, { media = null, episode 
           ? String(r.nzbUrl || r.link || '')
           : withTrackers(r.link, validHash, String(r.title || ''), ctx.trackers),
       hostLabel: r.hostLabel || releaseHostLabel(r) || null,
-      groupName: r.groupName || facts.groupName || r.group || null,
+      group: finalGroup,
+      groupName: finalGroup || null,
+      groupCategory: finalGroup ? groupCategory(finalGroup) : (r.groupCategory || 'noName'),
+      dangerousFiles: collectRowDangerousFiles(r),
       labels,
+      ...(reason ? { possible: reason } : {}),
       packSize: r.packSize ?? facts.packSize ?? null,
       externalPlayerOnly,
       externalPlayerReason,

@@ -24,8 +24,10 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import ext from '../sources/release-index.js'
-import { anitomyPure } from '../src/parse-title.js'
+import { anitomyPure, extractGroupPure } from '../src/parse-title.js'
 import { openSeedStore, importSeed, DEFAULT_SEED_URL, DEFAULT_SEED_META_URL } from './seed-store.mjs'
+import { createSeederRefresher } from './seeder-refresh.mjs'
+import { applyViewerPrefs, hasActiveViewerPrefs } from './apply-prefs.mjs'
 
 const DEFAULT_SOURCES_URL = 'https://pixeldrain.com/api/filesystem/qkW71xWE/sources.json'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -172,6 +174,12 @@ export function createLocalIndexServer (opts = {}) {
   const seedStore = openSeedStore(seedDir)
   let seedImporting = false
 
+  // Live tracker seeder refresher (enabled by default in production; off when a mocked fetch is injected without explicit opt-in)
+  const seederRefreshEnabled = opts.seederRefresh !== undefined
+    ? Boolean(opts.seederRefresh)
+    : (opts.seederScraper ? true : (opts.fetch ? false : (process.env.SEEDER_REFRESH ?? '1') !== '0'))
+  let seederRefresher = null
+
   const catchupStatePath = path.join(dataDir, 'catchup-state.json')
   function loadCatchupState () {
     try {
@@ -201,6 +209,18 @@ export function createLocalIndexServer (opts = {}) {
 
   /** Hot in-memory cache of serialized gzipped + plain JSON responses for sub-millisecond reads. */
   const mem = new Map()
+  seederRefresher = createSeederRefresher({
+    cacheFile: path.join(dataDir, 'seeder-cache.json'),
+    enabled: seederRefreshEnabled,
+    fetchImpl,
+    scrapeImpl: opts.seederScraper || null,
+    debounceMs: opts.seederDebounceMs ?? 250,
+    now: nowFn,
+    log,
+    onUpdated: (updatedHashes) => {
+      if (updatedHashes?.length) mem.clear()
+    }
+  })
   const mediaCache = new Map()
   const inflight = new Map()
   const queue = []
@@ -228,8 +248,20 @@ export function createLocalIndexServer (opts = {}) {
     return path.join(dataDir, 'anilist', String(id), `${ep}.rank.json.gz`)
   }
 
+  const ALLOWED_RESOLUTIONS = new Set(['2160', '1440', '1080', '720', '480', ''])
+  function normalizeResolution (raw) {
+    if (raw === '') return ''
+    const s = String(raw ?? '1080').trim().replace(/p$/i, '')
+    return ALLOWED_RESOLUTIONS.has(s) ? s : '1080'
+  }
+
   const thinUntil = new Map() // episode -> until when its possible matches stand without another lookup
   const thinMs = opts.thinMs ?? 30 * 60_000
+  const emptyThinMs = opts.emptyThinMs ?? (opts.thinMs !== undefined ? thinMs : 5 * 60_000)
+  const freshCooldownMs = opts.freshCooldownMs ?? 60_000
+  const maxConcurrentFresh = Math.max(1, Number(opts.maxConcurrentFresh ?? 4) || 4)
+  const lastFreshAt = new Map() // `${id}:${ep}` -> timestamp of last accepted fresh lookup
+  let activeFreshBuilds = 0
   const lookedAt = new Map() // episode only the seed has -> when a live lookup last found nothing better: there is no file whose age says so
   const SURE = ['recommended', 'foreign', 'unseeded', 'usenet', 'external']
   const holdsMore = (payload) => SURE.some((k) => payload?.sections?.[k]?.length)
@@ -241,6 +273,41 @@ export function createLocalIndexServer (opts = {}) {
     const last = new Set(possible.map(idOf))
     return { ...payload, sections: { ...payload.sections, raw: [...raw.filter((r) => !last.has(idOf(r))), ...possible] } }
   }
+  function backfillMissingGroups (payload) {
+    const secs = payload?.sections
+    if (!secs || typeof secs !== 'object') return false
+    let changed = false
+    for (const arr of Object.values(secs)) {
+      if (!Array.isArray(arr)) continue
+      for (const r of arr) {
+        if (!r || typeof r !== 'object') continue
+        if (r.group || r.groupName) continue
+        const inferred = extractGroupPure(r.title || '')
+        if (inferred) {
+          r.group = inferred
+          r.groupName = inferred
+          if (r.groupCategory === 'noName') r.groupCategory = 'known'
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+  function withLiveSeeders (entry, { enqueueStale = true } = {}) {
+    if (!entry) return entry
+    let payload
+    try { payload = JSON.parse(entry.json) } catch { return entry }
+    let changed = backfillMissingGroups(payload)
+    if (seederRefresher) {
+      const ov = seederRefresher.overlayPayload(payload, { enqueueStale })
+      if (ov?.changed) changed = true
+    }
+    if (!changed) return entry
+    const json = JSON.stringify(payload)
+    const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
+    return { ...entry, json, gz }
+  }
+
   /** `thin`: also an answer of possible matches only, which a live lookup may better (where there are sources to ask). */
   async function readCached (id, ep, { thin = false } = {}) {
     const key = `${id}:${ep}`
@@ -248,7 +315,7 @@ export function createLocalIndexServer (opts = {}) {
     const hit = mem.get(key)
     if (hit) {
       stats.memHits++
-      return hit
+      return withLiveSeeders(hit)
     }
     const file = rankFilePath(id, ep)
     let weak = null // an earlier lookup that found nothing sure: a seed with more goes before it, and after a while it is asked again
@@ -257,20 +324,25 @@ export function createLocalIndexServer (opts = {}) {
         const gz = fs.readFileSync(file)
         const json = zlib.gunzipSync(gz).toString('utf8')
         const at = fs.statSync(file).mtime
-        const entry = { json, gz, builtAt: at.toISOString(), cacheSource: 'hit' }
-        const payload = JSON.parse(json)
+        const entry = withLiveSeeders({ json, gz, builtAt: at.toISOString(), cacheSource: 'hit' })
+        const payload = JSON.parse(entry.json)
         if (holdsMore(payload)) {
           mem.set(key, entry)
           if (mem.size > 500) mem.delete(mem.keys().next().value)
           stats.diskHits++
           return entry
         }
-        weak = { entry, possible: payload?.sections?.possible || [], young: nowFn() - at < thinMs }
+        const possibleRows = payload?.sections?.possible || []
+        const ttl = possibleRows.length > 0 ? thinMs : emptyThinMs
+        weak = { entry, possible: possibleRows, young: nowFn() - at < ttl }
       } catch {}
     }
     if (seedStore.ready) {
       const rawPayload = seedStore.getRankPayload(id, ep, { trackers: effectiveTrackers() })
-      const sure = holdsMore(rawPayload)
+      // Ep > 1 with only 1 single-episode AutoGrab pick and zero batch menu in work-menus.jsonl is a thin seed:
+      // when live sources are configured, prefer a live lookup (falling back to the seed via `keepThin` if live finds nothing better).
+      const isSinglePickThin = rawPayload?.seedSingleOnly === true && hasSources
+      const sure = holdsMore(rawPayload) && !isSinglePickThin
       if (rawPayload && (sure || thin || !hasSources || weak?.young)) {
         let formatted = rawPayload
         if (typeof ext.formatSeedPayload === 'function') {
@@ -287,7 +359,9 @@ export function createLocalIndexServer (opts = {}) {
           formatted = { ...formatted, sections: { ...formatted.sections, possible: [...own, ...weak.possible.filter((r) => !has.has(r.key || r.hash))] } }
         }
         formatted = possibleLast(formatted)
-        const wrapped = { ...formatted, anilistId: id, episode: ep, builtAt: formatted.seededAt || new Date().toISOString() }
+        const { seedSingleOnly: _dropSeedSingleOnly, ...cleanFormatted } = formatted
+        const wrapped = { ...cleanFormatted, anilistId: id, episode: ep, builtAt: formatted.seededAt || new Date().toISOString() }
+        seederRefresher?.overlayPayload(wrapped, { enqueueStale: true })
         const json = JSON.stringify(wrapped)
         const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
         const entry = { json, gz, builtAt: wrapped.builtAt, cacheSource: 'seed' }
@@ -312,7 +386,12 @@ export function createLocalIndexServer (opts = {}) {
     const known = await readCached(id, ep, { thin: true })
     if (known) {
       if (thinUntil.size > 5000) thinUntil.clear()
-      thinUntil.set(`${id}:${ep}`, nowFn() + thinMs)
+      let isEmpty = false
+      try {
+        const parsed = JSON.parse(known.json)
+        isEmpty = !holdsMore(parsed) && !(parsed?.sections?.possible?.length > 0)
+      } catch {}
+      thinUntil.set(`${id}:${ep}`, nowFn() + (isEmpty ? emptyThinMs : thinMs))
     }
     return known
   }
@@ -335,9 +414,82 @@ export function createLocalIndexServer (opts = {}) {
     const entry = { json, gz, builtAt: wrapped.builtAt }
     if (holdsMore(payload)) mem.set(`${id}:${ep}`, entry) // (else read with the seed beside it)
     if (mem.size > 500) mem.delete(mem.keys().next().value)
+    indexLiveReleases(id, ep, wrapped)
     stats.builtCount++
     writeLatestSnapshot(id, ep, wrapped)
     return entry
+  }
+
+  const liveReleaseByHash = new Map()
+  const LIVE_HASH_MAX = 25000
+  function indexLiveReleases (id, ep, payload) {
+    const secs = payload?.sections
+    if (!secs || typeof secs !== 'object') return
+    for (const bucket of ['recommended', 'foreign', 'unseeded', 'possible']) {
+      const list = secs[bucket]
+      if (!Array.isArray(list)) continue
+      for (const r of list) {
+        const h = String(r?.hash || r?.btih || '').trim().toLowerCase()
+        if (!/^[0-9a-f]{40}$/.test(h)) continue
+        const name = String(r.title || r.name || '')
+        const displayName = String(r.displayName || name)
+        const group = String(r.group || /^\[([^\]]+)\]/.exec(name)?.[1] || '')
+        const isBatch = Boolean(r.isBatch || Number(r.episodesCovered) > 1)
+        const resTerm = Array.isArray(r.terms) ? r.terms.find((t) => t?.kind === 'resolution' && t?.text) : null
+        const resM = resTerm ? String(resTerm.text) : (/\b(2160p|1080p|720p|540p|480p|4k)\b/i.exec(name)?.[1]?.toLowerCase() || null)
+        if (liveReleaseByHash.size >= LIVE_HASH_MAX && !liveReleaseByHash.has(h)) {
+          liveReleaseByHash.delete(liveReleaseByHash.keys().next().value)
+        }
+        liveReleaseByHash.set(h, {
+          btih: h,
+          anilistId: Number(id),
+          episode: isBatch ? null : Number(ep),
+          episodesCovered: Number(r.episodesCovered) > 0 ? Number(r.episodesCovered) : 1,
+          isBatch,
+          name,
+          displayName,
+          group,
+          resolution: resM,
+          nyaa: Number(r.nyaa) > 0 ? Number(r.nyaa) : null,
+          size: Number(r.size) > 0 ? Number(r.size) : null,
+          seadex: Boolean(r.seadex || r.seadexBest),
+          source: 'cache'
+        })
+      }
+    }
+  }
+
+  async function hydrateLiveHashIndex () {
+    const root = path.join(dataDir, 'anilist')
+    if (!fs.existsSync(root)) return
+    let turn = performance.now()
+    const yieldTurn = async () => {
+      if (performance.now() - turn < 15) return
+      await new Promise((resolve) => setImmediate(resolve))
+      turn = performance.now()
+    }
+    try {
+      for (const d of await fs.promises.readdir(root, { withFileTypes: true })) {
+        if (stopped) return
+        await yieldTurn()
+        if (!d.isDirectory()) continue
+        const id = Number(d.name)
+        if (!Number.isSafeInteger(id) || id <= 0) continue
+        const dirPath = path.join(root, d.name)
+        let files
+        try { files = await fs.promises.readdir(dirPath) } catch { continue }
+        for (const f of files) {
+          if (stopped) return
+          const epM = /^(\d+)\.rank\.json\.gz$/.exec(f)
+          if (!epM) continue
+          await yieldTurn()
+          try {
+            const raw = zlib.gunzipSync(fs.readFileSync(path.join(dirPath, f)), { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8')
+            indexLiveReleases(id, Number(epM[1]), JSON.parse(raw))
+          } catch {}
+        }
+      }
+    } catch {}
   }
 
   /** Imports the published seed when it is another one than ours (or we have none), and serves it from then on. */
@@ -354,6 +506,7 @@ export function createLocalIndexServer (opts = {}) {
       stats.seedEpisodes = seedStore.count
       seedFailures = 0
       log(`seed hot-loaded: ${seedStore.count} episodes ready for millisecond lookups`)
+      hydrateRecentEventsFromSeed()
       return true
     } catch (err) {
       stats.lastError = `seed import: ${String(err?.message || err)}`
@@ -371,16 +524,222 @@ export function createLocalIndexServer (opts = {}) {
   }
 
   const recentEvents = []
-  function writeLatestSnapshot (id, ep, body) {
-    const top = body?.sections?.recommended?.[0] || null
-    recentEvents.unshift({
+  const HEX40_RE = /^[0-9a-f]{40}$/i
+  function parseValidUploadMs (iso, nowMs = Date.now()) {
+    if (typeof iso !== 'string' || !iso) return 0
+    const ts = Date.parse(iso)
+    if (!Number.isFinite(ts) || ts <= 0 || ts > nowMs + 3600_000) return 0
+    return ts
+  }
+  function extractTopRes (top) {
+    if (!top) return ''
+    if (Array.isArray(top.terms)) {
+      const rt = top.terms.find((t) => t && typeof t === 'object' && t.kind === 'resolution' && t.text)
+      if (rt) return String(rt.text)
+    }
+    const m = /\b(2160|1080|720|576|540|480)p\b/i.exec(String(top.title || ''))
+    return m ? `${m[1]}p` : ''
+  }
+  function summarizeRecentRow (r) {
+    if (!r || typeof r !== 'object') return null
+    const hash = String(r.hash || '').toLowerCase()
+    const grp = String(r.group || r.groupName || extractGroupPure(r.title || '') || '').trim()
+    const epsCov = Number(r.episodesCovered) > 0 ? Math.floor(Number(r.episodesCovered)) : 1
+    const isBatch = Boolean(r.isBatch || r.type === 'batch' || epsCov > 1)
+    const sz = Number(r.size) > 0 ? Math.floor(Number(r.size)) : null
+    const perEp = (r.packSize && Number(r.packSize.perEpisode) > 0)
+      ? Math.floor(Number(r.packSize.perEpisode))
+      : (isBatch && sz ? Math.round(sz / epsCov) : null)
+    const terms = Array.isArray(r.terms)
+      ? r.terms.slice(0, 12).map((t) => {
+          if (typeof t === 'string') return { text: t }
+          if (!t || typeof t !== 'object' || !t.text) return null
+          const out = { text: String(t.text).slice(0, 40) }
+          if (t.kind) out.kind = String(t.kind).slice(0, 24)
+          if (typeof t.chip === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(t.chip.trim())) out.chip = t.chip.trim()
+          return out
+        }).filter(Boolean)
+      : []
+    const labels = Array.isArray(r.labels)
+      ? r.labels.slice(0, 6).map((l) => {
+          if (typeof l === 'string') return { text: l.slice(0, 40) }
+          if (!l || typeof l !== 'object' || !l.text) return null
+          return { text: String(l.text).slice(0, 40), cls: String(l.cls || '').slice(0, 64), title: String(l.title || '').slice(0, 120) }
+        }).filter(Boolean)
+      : []
+    const delivery = (r.delivery && r.delivery.verdict === 'verified' && Array.isArray(r.delivery.selectedFiles) && r.delivery.selectedFiles.length)
+      ? {
+          verdict: 'verified',
+          selectedFiles: r.delivery.selectedFiles.slice(0, 8).map((f) => {
+            if (typeof f === 'string') return { path: f.slice(0, 320) }
+            return (f && typeof f.path === 'string') ? { index: Number(f.index) || 0, path: f.path.slice(0, 320) } : null
+          }).filter(Boolean)
+        }
+      : null
+    const dangerousFiles = Array.isArray(r.dangerousFiles) ? r.dangerousFiles.slice(0, 6).map((x) => String(x).slice(0, 120)) : []
+    return {
+      hash: HEX40_RE.test(hash) ? hash : '',
+      kind: r.kind === 'nzb' ? 'nzb' : 'torrent',
+      title: String(r.title || r.displayName || '').slice(0, 260),
+      displayName: String(r.displayName || r.title || '').slice(0, 220),
+      group: grp.slice(0, 64),
+      resolution: extractTopRes(r),
+      uploaded: typeof r.uploaded === 'string' ? r.uploaded : null,
+      size: sz,
+      perEpisodeSize: perEp,
+      episodesCovered: epsCov,
+      isBatch,
+      seeders: Number.isSafeInteger(r.seeders) ? r.seeders : null,
+      showSeeders: r.showSeeders !== false && r.kind !== 'nzb',
+      terms,
+      labels,
+      seadex: r.seadex === true,
+      seadexBest: r.seadexBest === true,
+      remake: r.remake === true,
+      dub: r.dub === true,
+      fansub: r.fansub === true,
+      adult: r.adult === true || String(r.host || '').toLowerCase() === 'sukebei',
+      dangerousFiles,
+      delivery
+    }
+  }
+  function makeRecentEvent (id, ep, body, fallbackIso = '') {
+    if (!body || typeof body !== 'object') return null
+    backfillMissingGroups(body)
+    seederRefresher?.overlayPayload(body, { enqueueStale: false })
+    const rec = Array.isArray(body?.sections?.recommended) ? body.sections.recommended : []
+    const nowMs = Date.now()
+    const eligible = rec.filter((r) => {
+      if (!r || typeof r !== 'object') return false
+      if (r.private === true || r.kind === 'nzb' || r.kind === 'external') return false
+      if (!HEX40_RE.test(String(r.hash || ''))) return false
+      return parseValidUploadMs(r.uploaded, nowMs) > 0
+    })
+    if (!eligible.length) return null
+    let newest = eligible[0]
+    let newestTs = parseValidUploadMs(newest.uploaded, nowMs)
+    for (let i = 1; i < eligible.length; i++) {
+      const ts = parseValidUploadMs(eligible[i].uploaded, nowMs)
+      if (ts > newestTs) { newest = eligible[i]; newestTs = ts }
+    }
+    const lead = eligible.find((r) => (newestTs - parseValidUploadMs(r.uploaded, nowMs)) <= 24 * 3600_000) || newest
+    const leadSum = summarizeRecentRow(lead)
+    const newestSum = (newest && newest.hash !== lead.hash) ? summarizeRecentRow(newest) : null
+    const allGroups = []
+    const seenG = new Set()
+    for (const r of rec) {
+      const g = String(r?.group || r?.groupName || extractGroupPure(r?.title || '') || '').trim()
+      if (!g) continue
+      const k = g.toLowerCase()
+      if (seenG.has(k)) continue
+      seenG.add(k)
+      allGroups.push(g)
+    }
+    const leadGrpLow = (leadSum?.group || '').toLowerCase()
+    const otherGroups = allGroups.filter((g) => g.toLowerCase() !== leadGrpLow).slice(0, 6)
+    const uploadedAt = leadSum?.uploaded || newestSum?.uploaded || null
+    const indexedAt = body?.builtAt || fallbackIso || new Date().toISOString()
+    return {
       anilistId: id,
       episode: ep,
-      at: body.builtAt,
-      count: body?.sections?.raw?.length || 0,
-      topTitle: top?.displayName || top?.title || null
+      uploadedAt,
+      indexedAt,
+      at: uploadedAt || indexedAt,
+      builtAt: indexedAt,
+      count: body?.sections?.raw?.length || rec.length,
+      recommendedCount: rec.length,
+      groupCount: allGroups.length,
+      otherGroups,
+      topTitle: leadSum?.title || null,
+      lead: leadSum,
+      newest: newestSum,
+      release: leadSum
+    }
+  }
+  function sortAndTrimRecentEvents () {
+    const nowMs = Date.now()
+    recentEvents.sort((a, b) => {
+      const ta = parseValidUploadMs(a?.uploadedAt || a?.lead?.uploaded, nowMs)
+      const tb = parseValidUploadMs(b?.uploadedAt || b?.lead?.uploaded, nowMs)
+      if (tb !== ta) return tb - ta
+      return String(b?.indexedAt || b?.at || '').localeCompare(String(a?.indexedAt || a?.at || ''))
     })
-    if (recentEvents.length > 100) recentEvents.length = 100
+    const cutoff48h = nowMs - 48 * 3600_000
+    let keep = 1000
+    while (keep < recentEvents.length && parseValidUploadMs(recentEvents[keep]?.uploadedAt || recentEvents[keep]?.lead?.uploaded, nowMs) >= cutoff48h) {
+      keep++
+    }
+    if (recentEvents.length > keep) recentEvents.length = keep
+  }
+  function writeLatestSnapshot (id, ep, body) {
+    const ev = makeRecentEvent(id, ep, body)
+    if (!ev) return
+    const idx = recentEvents.findIndex((x) => x.anilistId === id && x.episode === ep)
+    if (idx >= 0) recentEvents.splice(idx, 1)
+    recentEvents.unshift(ev)
+    sortAndTrimRecentEvents()
+  }
+  function hydrateRecentEventsFromDisk () {
+    const root = path.join(dataDir, 'anilist')
+    if (!fs.existsSync(root)) return
+    const entries = []
+    for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue
+      const aid = Number(d.name)
+      if (!Number.isSafeInteger(aid) || aid <= 0) continue
+      const dir = path.join(root, d.name)
+      for (const f of fs.readdirSync(dir)) {
+        const m = /^(\d+)\.rank\.json\.gz$/.exec(f)
+        if (!m) continue
+        const ep = Number(m[1])
+        if (!Number.isSafeInteger(ep) || ep <= 0) continue
+        const fp = path.join(dir, f)
+        try {
+          const st = fs.statSync(fp)
+          entries.push({ aid, ep, fp, mtimeMs: st.mtimeMs })
+        } catch {}
+      }
+    }
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const it of entries.slice(0, 600)) {
+      try {
+        const body = JSON.parse(zlib.gunzipSync(fs.readFileSync(it.fp)).toString('utf8'))
+        const ev = makeRecentEvent(it.aid, it.ep, body, new Date(it.mtimeMs).toISOString())
+        if (ev) recentEvents.push(ev)
+      } catch {}
+    }
+    sortAndTrimRecentEvents()
+  }
+  function hydrateRecentEventsFromSeed () {
+    if (!seedStore.ready) return 0
+    const entries = seedStore.recentEntries
+    if (!Array.isArray(entries) || !entries.length) return 0
+    const existing = new Set(recentEvents.map((x) => `${x.anilistId}:${x.episode}`))
+    const trackers = effectiveTrackers()
+    let added = 0
+    for (const row of entries.slice(0, 1200)) {
+      const aid = Number(row?.[0])
+      const ep = Number(row?.[1])
+      if (!Number.isSafeInteger(aid) || aid <= 0 || !Number.isSafeInteger(ep) || ep <= 0) continue
+      const k = `${aid}:${ep}`
+      if (existing.has(k)) continue
+      try {
+        const body = seedStore.getRankPayload(aid, ep, { trackers })
+        if (!body) continue
+        const ev = makeRecentEvent(aid, ep, body, body.seededAt || null)
+        if (ev) {
+          recentEvents.push(ev)
+          existing.add(k)
+          added++
+        }
+      } catch {}
+    }
+    if (added > 0) sortAndTrimRecentEvents()
+    return added
+  }
+  hydrateRecentEventsFromDisk()
+  if (seedStore.ready && seedStore.recentCount > 0) {
+    hydrateRecentEventsFromSeed()
   }
 
   // The cached files of each work. A write changes its folder, so only folders changed since the last look are read again
@@ -438,7 +797,8 @@ export function createLocalIndexServer (opts = {}) {
   const inflightSubs = new Map()
 
   async function buildEpisode (id, ep, { media = null, resolution = '1080', fresh = false, onProgress = null, onPartial = null } = {}) {
-    const key = `${id}:${ep}:${resolution}`
+    const safeRes = normalizeResolution(resolution)
+    const key = `${id}:${ep}:${safeRes}`
     if (!fresh) {
       const existing = await readCached(id, ep)
       if (existing) return existing
@@ -472,7 +832,7 @@ export function createLocalIndexServer (opts = {}) {
         anilistId: id,
         episode: ep,
         episodeCount: m.episodes || undefined,
-        resolution,
+        resolution: safeRes,
         titles,
         media: m
       }, {
@@ -506,7 +866,8 @@ export function createLocalIndexServer (opts = {}) {
   }
 
   function enqueue (id, ep, media = null) {
-    if (queue.some((q) => q.id === id && q.ep === ep) || inflight.has(`${id}:${ep}`)) return false
+    const prefix = `${id}:${ep}:`
+    if (queue.some((q) => q.id === id && q.ep === ep) || [...inflight.keys()].some((k) => k === `${id}:${ep}` || k.startsWith(prefix))) return false
     queue.push({ id, ep, media })
     drainQueue()
     return true
@@ -768,6 +1129,24 @@ export function createLocalIndexServer (opts = {}) {
     return res.end(entry.json)
   }
 
+  function applyPrefsToEntry (id, entry, prefs) {
+    if (!entry || !hasActiveViewerPrefs(prefs)) return entry
+    try {
+      const parsed = JSON.parse(entry.json)
+      const media = mediaCache.get(id)?.media || null
+      const menu = seedStore?.ready ? seedStore.readWorkMenu?.(id) : null
+      const shaped = applyViewerPrefs(parsed, prefs, {
+        duration: Number(media?.duration) || 24,
+        isAdultMedia: Boolean(media?.isAdult || menu?.isAdult)
+      })
+      const json = JSON.stringify(shaped)
+      const gz = zlib.gzipSync(Buffer.from(json, 'utf8'))
+      return { ...entry, json, gz }
+    } catch {
+      return entry
+    }
+  }
+
   async function readBody (req) {
     const chunks = []
     let bytes = 0
@@ -801,6 +1180,7 @@ export function createLocalIndexServer (opts = {}) {
           sourcesUrl: sourcesUrl || null,
           seedReady: seedStore.ready,
           seedImporting,
+          seederRefresh: seederRefresher.stats(),
           catchup: {
             enabled: catchupEnabled,
             running: catchupRunning,
@@ -810,7 +1190,9 @@ export function createLocalIndexServer (opts = {}) {
             caughtUpTotal: catchupState.caughtUpTotal
           },
           ...stats,
-          seedEpisodes: seedStore.count
+          seedEpisodes: seedStore.count,
+          seedEpisodeMenus: seedStore.episodeMenusCount,
+          seedHashes: seedStore.hashesCount
         })
       }
 
@@ -833,7 +1215,7 @@ export function createLocalIndexServer (opts = {}) {
             rss: false,
             torznab: false,
             mirrors: false,
-            seeders: false,
+            seeders: seederRefresher.enabled,
             existence: false,
             nzb: false,
             delays: false,
@@ -845,7 +1227,8 @@ export function createLocalIndexServer (opts = {}) {
             requests: '/requests',
             latest: '/latest.json',
             health: '/health.json',
-            episode: '/anime/anilist/{id}/{ep}.json'
+            episode: '/anime/anilist/{id}/{ep}.json',
+            release: '/releases/{btih}'
           },
           trackers: effectiveTrackers(),
           copy: {}
@@ -885,6 +1268,17 @@ export function createLocalIndexServer (opts = {}) {
       }
 
       if (req.method === 'GET' && parts.length === 1 && parts[0] === 'latest.json') {
+        if (seederRefresher && typeof seederRefresher.get === 'function') {
+          for (const ev of recentEvents) {
+            for (const key of ['lead', 'newest']) {
+              const row = ev?.[key]
+              if (row?.hash) {
+                const live = seederRefresher.get(row.hash)
+                if (live && Number.isSafeInteger(live.seeders)) row.seeders = live.seeders
+              }
+            }
+          }
+        }
         return sendJson(req, res, 200, { updatedAt: stats.lastPrebuildAt || stats.startedAt, events: recentEvents })
       }
 
@@ -964,6 +1358,29 @@ export function createLocalIndexServer (opts = {}) {
         return res.end(bodyBuf)
       }
 
+      // Release metadata lookup by torrent infohash (btih): GET /releases/{btih}
+      if (req.method === 'GET' && parts.length === 2 && parts[0] === 'releases' && /^[0-9a-f]{40}$/i.test(parts[1])) {
+        const btih = parts[1].toLowerCase()
+        const hit = liveReleaseByHash.get(btih) || seedStore?.lookupReleaseByHash?.(btih) || null
+        if (!hit) {
+          return sendJson(req, res, 404, { error: 'release not indexed', btih })
+        }
+        const mediaEntry = mediaCache.get(Number(hit.anilistId))?.media
+        const animeTitle = mediaEntry?.title?.english || mediaEntry?.title?.romaji || mediaEntry?.title?.userPreferred || null
+        return sendJson(req, res, 200, animeTitle ? { ...hit, animeTitle } : hit)
+      }
+
+      // Live/cached seeder count for a single release hash: GET /releases/{btih}/seeders
+      if (req.method === 'GET' && parts.length === 3 && parts[0] === 'releases' && parts[2] === 'seeders' && /^[0-9a-f]{40}$/i.test(parts[1])) {
+        const btih = parts[1].toLowerCase()
+        const hit = seederRefresher.get(btih)
+        if (!hit) {
+          seederRefresher.enqueue([{ btih }])
+          return sendJson(req, res, 404, { error: 'no cached seeder count yet', btih, queued: seederRefresher.enabled })
+        }
+        return sendJson(req, res, 200, { btih, seeders: hit.seeders, downloads: hit.downloads, checkedAt: hit.at, sources: hit.sources })
+      }
+
       // Fast Blu-ray bonus / subtitle / audio / OST companion lookup: GET /anime/anilist/{id}/bonuses.json
       if (req.method === 'GET' && parts[0] === 'anime' && parts[1] === 'anilist' && parts.length === 4 && parts[3] === 'bonuses.json') {
         const id = Number(parts[2])
@@ -999,8 +1416,8 @@ export function createLocalIndexServer (opts = {}) {
         const body = await readBody(req)
         const id = Number(body?.anilistId)
         const ep = Number(body?.episode) || 1
-        const resolution = body?.prefs?.resolution === '' ? '' : String(body?.prefs?.resolution || '1080')
-        const fresh = body?.fresh === true
+        const resolution = normalizeResolution(body?.prefs?.resolution)
+        const wantFresh = body?.fresh === true
         if (!Number.isSafeInteger(id) || id <= 0) return sendJson(req, res, 400, { error: 'anilistId required' })
         res.writeHead(200, {
           'content-type': 'application/x-ndjson; charset=utf-8',
@@ -1015,10 +1432,21 @@ export function createLocalIndexServer (opts = {}) {
             try { res.write(JSON.stringify(obj) + '\n') } catch {}
           }
         }
+        const epKey = `${id}:${ep}`
+        const freshLimited = wantFresh && (
+          (freshCooldownMs > 0 && nowFn() - (lastFreshAt.get(epKey) || 0) < freshCooldownMs) ||
+          activeFreshBuilds >= maxConcurrentFresh
+        )
+        const fresh = wantFresh && !freshLimited
         if (!fresh) {
           const cached = await readCached(id, ep)
           if (cached) {
-            writeLine({ type: 'done', list: JSON.parse(cached.json) })
+            const shaped = applyPrefsToEntry(id, cached, body?.prefs)
+            writeLine({ type: 'done', list: JSON.parse(shaped.json) })
+            return res.end()
+          }
+          if (freshLimited) {
+            writeLine({ type: 'error', error: 'fresh refresh rate limited; retry shortly' })
             return res.end()
           }
         }
@@ -1026,35 +1454,69 @@ export function createLocalIndexServer (opts = {}) {
           writeLine({ type: 'error', error: 'no sources configured on local server' })
           return res.end()
         }
+        if (fresh) {
+          if (lastFreshAt.size > 5000) lastFreshAt.clear()
+          lastFreshAt.set(epKey, nowFn())
+          activeFreshBuilds++
+        }
         try {
+          // Never trust client-supplied `body.query.media`: always resolve authoritative metadata by `anilistId`
+          // so cross-origin clients cannot poison the shared episode cache.
           const built = await buildEpisode(id, ep, {
-            media: body?.query?.media || null,
+            media: null,
             resolution,
             fresh,
             onProgress: (evt) => writeLine({ type: 'progress', ...evt }),
-            onPartial: (list) => writeLine({ type: 'partial', list })
+            onPartial: (list) => {
+              const outList = hasActiveViewerPrefs(body?.prefs) ? applyViewerPrefs(list, body.prefs) : list
+              writeLine({ type: 'partial', list: outList })
+            }
           })
-          if (built) writeLine({ type: 'done', list: JSON.parse(built.json) })
-          else writeLine({ type: 'error', error: 'no results' })
+          if (built) {
+            const shaped = applyPrefsToEntry(id, built, body?.prefs)
+            writeLine({ type: 'done', list: JSON.parse(shaped.json) })
+          } else writeLine({ type: 'error', error: 'no results' })
         } catch (err) {
           writeLine({ type: 'error', error: String(err?.message || err) })
+        } finally {
+          if (fresh) activeFreshBuilds = Math.max(0, activeFreshBuilds - 1)
         }
         return res.end()
       }
 
-      // On-demand ranked response (serves from cache in <5 ms when pre-built)
+      // On-demand ranked response (serves from cache in <5 ms when pre-built unless `fresh: true`)
       if (req.method === 'POST' && parts.length === 1 && parts[0] === 'rank') {
         const body = await readBody(req)
         const id = Number(body?.anilistId)
         const ep = Number(body?.episode) || 1
-        const resolution = body?.prefs?.resolution === '' ? '' : String(body?.prefs?.resolution || '1080')
+        const resolution = normalizeResolution(body?.prefs?.resolution)
+        const wantFresh = body?.fresh === true
         if (!Number.isSafeInteger(id) || id <= 0) return sendJson(req, res, 400, { error: 'anilistId required' })
-        const cached = await readCached(id, ep)
-        if (cached) return sendCached(req, res, cached)
+        const epKey = `${id}:${ep}`
+        const freshLimited = wantFresh && (
+          (freshCooldownMs > 0 && nowFn() - (lastFreshAt.get(epKey) || 0) < freshCooldownMs) ||
+          activeFreshBuilds >= maxConcurrentFresh
+        )
+        const fresh = wantFresh && !freshLimited
+        if (!fresh) {
+          const cached = await readCached(id, ep)
+          if (cached) return sendCached(req, res, applyPrefsToEntry(id, cached, body?.prefs))
+          if (freshLimited) return sendJson(req, res, 429, { error: 'fresh refresh rate limited; retry shortly' })
+        }
         if (!hasSources) return sendJson(req, res, 404, { error: 'no sources configured on local server' })
-        const built = await buildEpisode(id, ep, { resolution })
-        if (built) return sendCached(req, res, built)
-        return sendJson(req, res, 404, { error: 'no results' })
+        if (fresh) {
+          if (lastFreshAt.size > 5000) lastFreshAt.clear()
+          lastFreshAt.set(epKey, nowFn())
+          activeFreshBuilds++
+        }
+        try {
+          // Never trust client-supplied `body.query.media`: always resolve authoritative metadata by `anilistId`.
+          const built = await buildEpisode(id, ep, { media: null, resolution, fresh })
+          if (built) return sendCached(req, res, applyPrefsToEntry(id, built, body?.prefs))
+          return sendJson(req, res, 404, { error: 'no results' })
+        } finally {
+          if (fresh) activeFreshBuilds = Math.max(0, activeFreshBuilds - 1)
+        }
       }
 
       // Queue pre-build ahead of time
@@ -1072,7 +1534,7 @@ export function createLocalIndexServer (opts = {}) {
       return sendJson(req, res, 404, {
         error: 'not found',
         mode: 'local-prebuilder',
-        routes: ['GET /health.json', 'GET /site.json', 'GET /latest.json', 'GET /anime/anilist/{id}/{ep}.rank.json', 'POST /rank', 'POST /rank/stream', 'POST /requests']
+        routes: ['GET /health.json', 'GET /site.json', 'GET /latest.json', 'GET /releases/{btih}', 'GET /anime/anilist/{id}/{ep}.rank.json', 'POST /rank', 'POST /rank/stream', 'POST /requests']
       })
     } catch (err) {
       return sendJson(req, res, 500, { error: String(err?.message || err) })
@@ -1087,6 +1549,7 @@ export function createLocalIndexServer (opts = {}) {
     refreshSeed,
     readCached,
     writeCached,
+    seederRefresher,
     stats,
     async start () {
       await new Promise((resolve) => server.listen(port, host, resolve))
@@ -1094,6 +1557,22 @@ export function createLocalIndexServer (opts = {}) {
       const boundPort = typeof addr === 'object' && addr ? addr.port : port
       log(`listening on http://${host}:${boundPort} (cache: ${dataDir}, seed: ${seedStore.count} eps, sources: ${hasSources ? (sourcesUrl || 'FEED_URLS') : 'not set'})`)
       if (sourcesUrl) refreshManifestTrackers().catch(() => {})
+      if (seedStore.ready && !seedStore.hashesCount) {
+        setTimeout(() => seedStore.ensureBtihIndex().catch(() => {}), 50).unref()
+      }
+      if (seedStore.ready && !seedStore.recentCount) {
+        setTimeout(() => {
+          seedStore.ensureRecentIndex()
+            .then((n) => {
+              if (n > 0) {
+                const added = hydrateRecentEventsFromSeed()
+                if (added > 0) log(`recent feed hydrated from seed: +${added} releases (${recentEvents.length} total)`)
+              }
+            })
+            .catch(() => {})
+        }, 150).unref()
+      }
+      setTimeout(() => hydrateLiveHashIndex().catch(() => {}), 100).unref()
       if (seedUrl && !seedStore.ready && !seedImporting) {
         refreshSeed()
       } else if (seedCheckHours > 0) {
@@ -1117,6 +1596,7 @@ export function createLocalIndexServer (opts = {}) {
       if (seedTimer) clearInterval(seedTimer)
       clearTimeout(seedSoon)
       stopped = true
+      seederRefresher.stop()
       seedStore.close()
       await new Promise((resolve) => server.close(resolve))
     }

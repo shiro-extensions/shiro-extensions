@@ -259,7 +259,7 @@ export default new class ReleaseMatcherExtension extends AbstractSource {
       const res = await fetch(`${base}/rank`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ anilistId, episode, prefs: { resolution: query?.resolution || '1080' } })
+        body: JSON.stringify({ anilistId, episode, ...(opts?.fresh ? { fresh: true } : {}), prefs: { resolution: query?.resolution || '1080' } })
       })
       if (res.ok) {
         const body = await res.json()

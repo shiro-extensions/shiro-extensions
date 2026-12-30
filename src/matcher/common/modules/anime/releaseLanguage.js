@@ -31,7 +31,7 @@ const LANGUAGE_TAGS = [
   ['pt', /(?:^|[\s[(_./-])(?:PT-?BR|POR|Legendado|Dublado|Portugu[eê]s)(?:$|[\s\])_./-])/i],
   ['de', /(?:^|[\s[(_./-])(?:GER|GERMAN|Deutsch|DUB\s*GER)(?:$|[\s\])_./-])/i],
   ['pl', /(?:^|[\s[(_./-])(?:PL|POL|Napisy|Lektor|Dubbing\s*PL)(?:$|[\s\])_./-])/i],
-  ['ru', /(?:^|[\s[(_./-])(?:RUS|RU|Russian)(?:$|[\s\])_./-])|[Ѐ-ӿ]/],
+  ['ru', /(?:^|[\s[(_./-])(?:RUS|RU|Russian)(?:$|[\s\])_./-])|[Ѐ-ӿ]{2,}/],
   // Chinese tags and the Chinese fansub scene's own subtitle vocabulary (字幕组, 简体, 简日,
   // 内嵌, 内挂, 外挂, 中日英字幕, 双语, 中字, 新番). A bare ideograph is not a tag: it is read
   // as script, in this slot, by `hanScriptLanguage`.
@@ -117,13 +117,19 @@ const LEADING_GROUP_RX = /^\s*[[(]([^\])]{1,40})[\])]/
  * @param {string} title
  * @returns {string | null}
  */
+const GROUP_FALSE_POSITIVE_RE = /^(?:de\.us|wpp_de_puku|spa&zsp)$/i
+
 export function detectGroupLanguage (title) {
   const group = String(title || '').match(LEADING_GROUP_RX)?.[1]
   if (!group) return null
-  // Split on the delimiters a group name actually uses, so only whole tokens are compared.
-  const tokens = group.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  if (GROUP_FALSE_POSITIVE_RE.test(group.trim())) return null
+  // Split on Unicode non-letter/non-digit delimiters so diacritics (`Aventurierii Spaţiului`)
+  // never split a single word into a false language token (`spa`).
+  const tokens = group.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)
   if (!tokens.length) return null
+  const hasEnLocale = tokens.includes('us') || tokens.includes('uk') || tokens.includes('en') || tokens.includes('eng')
   for (const [code, names] of GROUP_LANGUAGE_CODES) {
+    if (code === 'de' && hasEnLocale) continue
     if (tokens.some((t) => names.includes(t))) return code
   }
   return null
@@ -163,18 +169,28 @@ export const LANGUAGE_LABELS = {
  * @param {string} title
  * @returns {string | null}
  */
+/** Negated English subtitle phrases (`[NO EN SUBS]`, `Without English Subs`) that must never count as English evidence. */
+const NEGATED_ENGLISH_RX = /(?:^|[\s[({_./+,:;|&-])(?:no|without|sin|sans|ohne|senza|sem|bez)[\s._-]+(?:en|eng|english)(?:[\s._-]*(?:subs?|subbed|subtitles?|dub(?:bed)?))?(?=$|[\s\])}_./+,:;|&-])/gi
+/** Spanish/French prepositional `"Subs en español"` / `"[SUBS-EN-ESPAÑOL]"` phrases where `"en"` means `"in"`, not English. */
+const PREPOSITIONAL_EN_RX = /(?:^|[\s[({_./+,:;|&-])(?:subs?|subtitles?|subtitulados?|doblados?|audio)[\s._-]+en[\s._-]+(?:espa[nñ]ol|castellano|latino|fran[cç]ais|portugu[eê]s|italiano|deutsch|polski)(?=$|[\s\])}_./+,:;|&-])/gi
+/** Case-insensitive `en` + `sub` pairs (`[En Sub]`, `[En-Fr Sub]`, `[En+Jp subs]`, `(ar-en_sub)`, `EN subs`, `enSub`) plus uppercase `Sub...EN` (`{SUB.EN.JAP}`), run after `PREPOSITIONAL_EN_RX` strips Spanish/French `"Subs en español"`. */
+const UPPER_EN_SUB_RX = /(?:^|[\s[({_./+,:;|&-])(?:(?:[Ss][Uu][Bb][Ss]?|SUBS?)[\s_.-]?(?:[A-Z]{2,3}[._-])?EN(?:[._-][A-Z]{2,3})*|(?:[A-Za-z]{2,3}[-/+&_.,])?[Ee][Nn](?:[-/+&_.,][A-Za-z]{2,3})*[\s_.-]?[Ss][Uu][Bb][Ss]?|EN(?:\s+[A-Z]{2,3})+[\s_.-]?[Ss][Uu][Bb][Ss]?|[Ee][Nn][Ss][Uu][Bb][Ss]?)(?=$|[\s\])}_./+,:;|&-])/
+const stripNegatedEnglish = (t) => t.replace(NEGATED_ENGLISH_RX, ' ').replace(PREPOSITIONAL_EN_RX, ' ')
+
 export function detectReleaseLanguage (title) {
   const t = String(title || '')
   if (!t) return null
-  // An explicit English marker wins outright — "Multi-Sub" releases carry every tag.
-  if (/(?:^|[\s[(_.,+|/-]|\bsubs?:)(?:ENG|English|Multi[\s-]?Sub|MultiSub|Multiple[\s_.-]Subtitles?|Dual[\s-]?Audio)(?:$|[\s\])_.,+|/-])/i.test(t)) {
+  const tEng = stripNegatedEnglish(t)
+  // An explicit English marker wins outright — "Multi-Sub" releases carry every tag
+  // except French-only services (ADN) whose "Multi Subs" is French/German, not English.
+  if (/(?:^|[\s[({_.,+|/-]|\bsubs?:)(?:ENG|English|Dual[\s-]?Audio|VOSTA|VOSTENG|Subs?[\s_.-]?ENG)(?:$|[\s\])}_.,+|/:-])/i.test(tEng) || (MULTI_SUB_RX.test(tEng) && !FRENCH_SERVICE_RX.test(t)) || UPPER_EN_SUB_RX.test(tEng) || CJK_ENGLISH_SUB_RX.test(tEng)) {
     return null
   }
   // English named as a country or locale code in a track list: Erai-raws' `[Multiple Subtitle]
   // [US][BR][MX][ES]…[RU]`, `[EN-US][ES-LA][PT-BR]`, `[EN]`. Without this the list's other codes
   // (`[RU]`, `[PL]`, `PT-BR`) folded releases that carry English subtitles (owner C4: fold only on
   // evidence of no English sub). Found reading the bracket-code titles of the 91afc4db replay.
-  if (namesEnglishCode(t)) return null
+  if (namesEnglishCode(tEng)) return null
   for (const [code, re] of LANGUAGE_TAGS) {
     if (re.test(t)) return code
     // Script sits where the bare-ideograph rule did: after every Chinese tag, before Korean.
@@ -212,8 +228,8 @@ export function detectReleaseLanguage (title) {
   return detectGroupLanguage(t)
 }
 
-/** English as a code: `[US]`, `[UK]`, `[EN]` alone in a bracket, or `EN-US` / `EN-GB` as a list item. */
-const ENGLISH_CODE_RX = /[[(]\s*(?:US|UK|EN)\s*[\])]|(?:^|[\s[(,|/+&_.-])EN-(?:US|GB)(?=$|[\s\]),|/+&_.-])/i
+/** English as a code: `[US]`, `[UK]`, `[EN]`, `{EN}` alone in a bracket, or `EN-US` / `EN-GB` as a list item. */
+const ENGLISH_CODE_RX = /[[({]\s*(?:US|UK|EN)\s*[\])}]|(?:^|[\s[({,|/+&_.-])EN-(?:US|GB)(?=$|[\s\])},|/+&_.-])/i
 /**
  * `EN` among other codes in a bracket holding nothing but codes: geckyzz's `DUAL-AUD (JA EN)`
  * and `DUAL (EN FR/VOSTFR)`. Upper case only, and every other item must be a code too, so
@@ -221,14 +237,15 @@ const ENGLISH_CODE_RX = /[[(]\s*(?:US|UK|EN)\s*[\])]|(?:^|[\s[(,|/+&_.-])EN-(?:U
  * 418f4216: the 18-seeder `DUAL (EN FR/VOSTFR)` episode still read French, so a 1-seeder
  * `DUBBED (EN)` copy went first.
  */
-const EN_CODE_LIST_RX = /[[(]\s*(?:(?:[A-Z]{2,3}(?:-[A-Z]{2})?|VOSTFR|VOSTA)[\s,/+&|;]+)*EN(?:-(?:US|GB))?(?:[\s,/+&|;]+(?:[A-Z]{2,3}(?:-[A-Z]{2})?|VOSTFR|VOSTA))*\s*[\])]/
+const EN_CODE_LIST_RX = /[[({]\s*(?:(?:[A-Z]{2,3}(?:-[A-Z]{1,2})?|VOSTFR|VOSTA|VF|SUBS?|MULTi)[\s,/+&|;_.-]+)*EN(?:-(?:US|GB))?(?:[\s,/+&|;_.-]+(?:[A-Z]{2,3}(?:-[A-Z]{1,2})?|VOSTFR|VOSTA|VF|SUBS?))*\s*[\])}]|(?:^|[\s[({_./+,|&;-])(?:VF|VOST(?:FR)?|JAP|JPN|JP|JA|FR|FRE|FRA|ES|ESP|SPA|DE|GER|DEU|IT|ITA|PT|POR|RU|RUS|PL|POL|CHS|CHT|ZH)[._/-]EN(?=$|[\s\])}_./+,|&;-])|(?<![A-Za-z])EN(?=[,/+&]\s*(?:JP|JA|JPN|JAP|FR|FRE|FRA|ES|ESP|SPA|DE|GER|DEU|IT|ITA|PT|POR|RU|RUS|PL|POL|ZH|CHS|CHT|ID|MS|TH|VI|TR|NL|AR)\b)/
+const CJK_ENGLISH_SUB_RX = /(?:英[文语語字简繁中日韩韓德法俄西意葡泰越阿印双雙多软軟硬]{0,4}(?:[内內外][封挂掛嵌]|字幕)|[内內外][封挂掛嵌][简繁中日韩韓德法俄西意葡泰越阿印双雙多]{0,4}英[文语語字]?|(?:^|[\s[【(/_+&-])[简繁中日韩韓德法俄西意葡泰越阿印原盘盤官]{0,4}英字(?=$|[\s\]】)/_+&-])|双语英|雙語英)/
 /**
  * English joined to another track by `+` (`VOSTFR+EN`, `EN+PT`), or the French scene's `VOSTA` (VO sous-titrée anglais:
  * English subtitles). Upper-case `EN` only. Read only before a subtitle claim folds a row (`detectReleaseLanguage`).
  */
-const ENGLISH_JOINED_RX = /\+EN(?=$|[\s\])_.,+&|/-])|(?:^|[\s[(_.,+&|/-])EN\+|(?:^|[\s[(_.,+&|/-])VOSTA(?=$|[\s\])_.,+&|/-])/
+const ENGLISH_JOINED_RX = /\+EN(?=$|[\s\])_.,+&|/-])|(?:^|[\s[(_.,+&|/-])EN\+|(?:^|[\s[(_.,+&|/-])VOST(?:A|ENG)(?=$|[\s\])_.,+&|/-])/
 /** @param {string} t */
-const namesEnglishCode = (t) => ENGLISH_CODE_RX.test(t) || EN_CODE_LIST_RX.test(t)
+const namesEnglishCode = (t) => ENGLISH_CODE_RX.test(t) || EN_CODE_LIST_RX.test(t) || CJK_ENGLISH_SUB_RX.test(t)
 
 /**
  * Two-letter codes that stand for a subtitle language when they fill a bracket alone. Not JP
@@ -284,17 +301,20 @@ export function releaseLanguageLabel (title, known) {
  * in a bracket of its own or glued to "sub" here — as a bare token it is too short to mean
  * anything; `EN_LISTED_RX` reads it inside a list.
  */
-const EXPLICIT_ENGLISH_RX = /(?:^|[\s[(_./+,:;|&-])(?:ENG|English|Eng(?:lish)?[\s_.-]?(?:Subs?|Subbed|Subtitles?|Dub(?:bed)?)|EN(?:[-/+&][A-Z]{2,3})*[\s_.-]?Subs?|Subs?[\s_.-]?(?:EN|ENG))(?:$|[\s\])_./+,:;|&-])|[[(]EN[\])]/i
+const EXPLICIT_ENGLISH_RX = /(?:^|[\s[({_./+,:;|&-])(?:ENG|English|VOSTA|VOSTENG|Eng(?:lish)?[\s_.-]?(?:Subs?|Subbed|Subtitles?|Dub(?:bed)?)|Subs?[\s_.-]?ENG)(?:$|[\s\])}_./+,:;|&-])|[[({]EN[\])}]/i
 /**
  * `EN` as one item of a language list — `Sub(GB,BIG5,JP,EN)`, `[JP, PT-BR, EN, SP, FR]`,
  * `(EN|VOSTFR)`, `[EN&Chinese-Sub]`, `[EN-US]`. Upper case only and delimited by list
  * punctuation on both sides, so the French "en" of a title never reads as English.
  */
-const EN_LISTED_RX = /(?<=[[(,|&+/:;]\s*)EN(?:-US)?(?=\s*[\]),|&+/;])/
+const EN_LISTED_RX = /(?<=[[({,|&+/:;._-]\s*)EN(?:-US)?(?=\s*[\])},|&+/;._-])/
 /** @param {string} t */
-const namesEnglish = (t) => EXPLICIT_ENGLISH_RX.test(t) || EN_LISTED_RX.test(t) || namesEnglishCode(t)
+const namesEnglish = (t) => {
+  const s = stripNegatedEnglish(t)
+  return EXPLICIT_ENGLISH_RX.test(s) || UPPER_EN_SUB_RX.test(s) || EN_LISTED_RX.test(s) || namesEnglishCode(s)
+}
 /** "Multi-Sub" releases carry every common track, English first among them. */
-const MULTI_SUB_RX = /(?:^|[\s[(_./+,-])(?:Multi[\s_.-]?Subs?|MultiSubs?|Multiple[\s_.-]Subtitles?)(?:$|[\s\])_./+,-])/i
+const MULTI_SUB_RX = /(?:^|[\s[({_./+,:|-])(?:Multi[\s_.-]?Subs?|MultiSubs?|M-SUBS?|Multiple[\s_.-]Subtitles?)(?:$|[\s\])}_./+,:|-])/i
 /** Japanese plus an English dub, in the English scene's own vocabulary. */
 const DUAL_AUDIO_RX = /(?:^|[\s[(_./+,-])Dual[\s_.-]?Audio(?:$|[\s\])_./+,-])/i
 
@@ -322,14 +342,14 @@ const claim = (body) => new RegExp(CLAIM_OPEN + '(?:' + body + ')' + CLAIM_CLOSE
  * here because "Dual Audio [Sub Indo]" is an Indonesian release, not an English one.
  */
 const SUBTITLE_CLAIM_TAGS = [
-  ['fr', claim(String.raw`VOSTFR|VOSTA|VFF|VFQ|VF(?!-\d)|TRUEFRENCH|Sub[\s_.-]?FR|Fran[cç]ais|(?:French|FR)` + SUB)],
+  ['fr', claim(String.raw`VOSTFR|VFF|VFQ|VF(?!-\d)|TRUEFRENCH|Sub[\s_.-]?FR|Fran[cç]ais|(?:French|FR)` + SUB)],
   ['pt', claim(String.raw`PT[\s_.-]?BR|Legendado|Dublado|Portugu[eê]s|Sub[\s_.-]?PT|(?:Portuguese|PT)` + SUB)],
   ['it', claim(String.raw`SubITA|Sub[\s_.-]?ITA|Italian` + SUB)],
   ['es', claim(String.raw`SubEsp|Sub[\s_.-]?(?:Esp|Spa)|Castellano|Espa[nñ]ol|Latino|(?:Spanish|Esp|Spa)` + SUB)],
   ['de', claim(String.raw`Deutsch|GerSub|DUB[\s_.-]?GER|(?:German|Ger)` + SUB)],
   ['pl', claim(String.raw`Napisy|Lektor|Dubbing[\s_.-]?PL|Sub[\s_.-]?PL|(?:Polish|PL)` + SUB)],
   ['ru', claim(String.raw`Субтитры|Озвучка|(?:Russian|Rus)` + SUB)],
-  ['zh', claim(String.raw`CHS|CHT|BIG5|简体|繁体|简繁|中文|Chinese` + SUB)],
+  ['zh', new RegExp(CLAIM_OPEN + '(?:CHS|CHT|BIG5|简体|繁体|简繁|中文|Chinese' + SUB + ')' + CLAIM_CLOSE + '|(?:[简繁][体體中日]|[内內外][嵌封挂掛]|字幕[组組社])', 'i')],
   ['ko', claim(String.raw`KOR|Korean` + SUB)],
   ['ar', claim(String.raw`Arabic|مترجم`)],
   ['id', claim(String.raw`SubIndo|Sub[\s_.-]?Indo|Indonesian?|Bahasa|Indo` + SUB)],

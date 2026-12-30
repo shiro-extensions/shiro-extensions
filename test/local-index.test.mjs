@@ -986,7 +986,7 @@ test('what only the new seed brought does not stay beside the old one', async ()
   const bring = (c, more = []) => importSeed({ seedUrl: 'https://seed.example.test/seed.tar.zst', seedMetaUrl: '', seedDir: dir, force: true, log: () => {}, fetchImpl: async () => new Response(zlib.zstdCompressSync(makeTarBuffer([
     { name: 'live/serve/live/episode-answers.jsonl', data: JSON.stringify({ anilistId: 1, episode: 1, rows: [{ btih: HEX(c), name: `[${c}] Show - 01`, seeders: 3 }] }) + '\n' }, ...more])), { status: 200 }) })
   await bring('a')
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'live', 'seed-meta.json'])
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'btih.idx.json', 'live', 'recent.idx.json', 'seed-meta.json'])
   // Stopped where the new files stand and the meta file does not, with no more done to any file: as if killed there
   const { writeFileSync, renameSync, rmSync } = fs
   const dead = () => { throw new Error('killed') }
@@ -996,7 +996,7 @@ test('what only the new seed brought does not stay beside the old one', async ()
   // The very first import, killed there: nothing half stands as a seed
   const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-first-'))
   fs.cpSync(dir, fresh, { recursive: true, filter: (f) => !f.endsWith('.old') })
-  fs.writeFileSync(path.join(fresh, '.swap-added.json'), JSON.stringify({ pid: 4194300, added: ['live/serve/live/episode-answers.jsonl', 'bonuses.json', 'answers.idx.json'] }))
+  fs.writeFileSync(path.join(fresh, '.swap-added.json'), JSON.stringify({ pid: 4194300, added: ['live/serve/live/episode-answers.jsonl', 'bonuses.json', 'btih.idx.json', 'recent.idx.json', 'answers.idx.json'] }))
   const none = openSeedStore(fresh)
   assert.deepEqual([none.ready, fs.readdirSync(fresh).filter((f) => f !== 'live'), fs.existsSync(path.join(fresh, 'live/serve/live/episode-answers.jsonl'))], [false, [], false])
   fs.rmSync(fresh, { recursive: true, force: true })
@@ -1008,7 +1008,7 @@ test('what only the new seed brought does not stay beside the old one', async ()
   assert.equal(store.meta, null, 'nothing of a meta file that is gone')
   store.close()
   fs.renameSync(path.join(dir, 'x'), path.join(dir, 'seed-meta.json'))
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'live', 'seed-meta.json'])
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['answers.idx.json', 'btih.idx.json', 'live', 'recent.idx.json', 'seed-meta.json'])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -1521,4 +1521,134 @@ test('a first seed that cannot be had is asked for again soon, and a long check 
   await new Promise((resolve) => setTimeout(resolve, 400))
   assert.equal(asked, then, 'a stopped server asks no more')
   fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+test('GET /releases/{btih} resolves seeded work menus, seeded episodes, live cached episodes, and 404s unknown hashes', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shiru-btih-lookup-'))
+  const workHash = HEX('1')
+  const epHash = HEX('2')
+  const liveHash = HEX('3')
+  const missHash = HEX('9')
+
+  const workMenusLine = JSON.stringify({
+    anilistId: 16498,
+    episodes: 25,
+    sections: {
+      recommended: [{
+        btih: workHash,
+        name: '[ZeroBuild] Attack on Titan Season 1 (BD 1080p HEVC)',
+        displayName: 'Attack on Titan Season 1',
+        group: 'ZeroBuild',
+        isBatch: true,
+        episodesCovered: 25,
+        size: 107700108828,
+        nyaa: 1840030,
+        seadex: true,
+        terms: [{ text: '1080p', kind: 'resolution' }]
+      }]
+    }
+  })
+  const epLine = JSON.stringify({
+    anilistId: 154587,
+    episode: 5,
+    rows: [{
+      btih: epHash,
+      name: '[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCDEF12].mkv',
+      displayName: 'Sousou no Frieren - 05',
+      group: 'SubsPlease',
+      isBatch: false,
+      episodesCovered: 1,
+      size: 1450000000,
+      nyaa: 1730001
+    }]
+  })
+  const tarBuf = zlib.zstdCompressSync(makeTarBuffer([
+    { name: 'work-menus.jsonl', data: workMenusLine + '\n' },
+    { name: 'live/serve/live/episode-answers.jsonl', data: epLine + '\n' }
+  ]))
+  const sha = crypto.createHash('sha256').update(tarBuf).digest('hex')
+  const fetchImpl = async (u) => /seed\.json/.test(String(u))
+    ? new Response(JSON.stringify({ sha256: sha }), { status: 200 })
+    : new Response(tarBuf, { status: 200 })
+
+  const seedDir = path.join(tmp, 'seed')
+  const imported = await importSeed({
+    seedUrl: 'https://seed.example.test/seed.tar.zst',
+    seedMetaUrl: 'https://seed.example.test/seed.json',
+    seedDir,
+    fetchImpl,
+    log: () => {}
+  })
+  assert.equal(imported.hashesIndexed, 2)
+
+  const app = createLocalIndexServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: path.join(tmp, 'cache'),
+    seedDir,
+    seedUrl: '',
+    sourcesUrl: 'off',
+    feedUrls: '',
+    refreshMinutes: 0,
+    log: () => {}
+  })
+  const { port } = await app.start()
+  const base = `http://127.0.0.1:${port}`
+  try {
+    // 1. Work-menu batch hit
+    const r1 = await fetch(`${base}/releases/${workHash.toUpperCase()}`)
+    assert.equal(r1.status, 200)
+    const b1 = await r1.json()
+    assert.equal(b1.btih, workHash)
+    assert.equal(b1.anilistId, 16498)
+    assert.equal(b1.isBatch, true)
+    assert.equal(b1.episodesCovered, 25)
+    assert.equal(b1.group, 'ZeroBuild')
+    assert.equal(b1.displayName, 'Attack on Titan Season 1')
+    assert.equal(b1.resolution, '1080p')
+    assert.equal(b1.seadex, true)
+
+    // 2. Single-episode seed hit
+    const r2 = await fetch(`${base}/releases/${epHash}`)
+    assert.equal(r2.status, 200)
+    const b2 = await r2.json()
+    assert.equal(b2.btih, epHash)
+    assert.equal(b2.anilistId, 154587)
+    assert.equal(b2.episode, 5)
+    assert.equal(b2.isBatch, false)
+    assert.equal(b2.group, 'SubsPlease')
+    assert.equal(b2.displayName, 'Sousou no Frieren - 05')
+    assert.equal(b2.resolution, '1080p')
+
+    // 3. Live cached release hit (added after seed)
+    app.writeCached(200001, 12, {
+      sections: {
+        recommended: [{
+          hash: liveHash,
+          title: '[Erai-raws] Live Airing Show - 12 [1080p].mkv',
+          displayName: 'Live Airing Show - 12',
+          group: 'Erai-raws',
+          size: 900000000
+        }]
+      }
+    })
+    const r3 = await fetch(`${base}/releases/${liveHash}`)
+    assert.equal(r3.status, 200)
+    const b3 = await r3.json()
+    assert.equal(b3.anilistId, 200001)
+    assert.equal(b3.episode, 12)
+    assert.equal(b3.group, 'Erai-raws')
+    assert.equal(b3.source, 'cache')
+
+    // 4. Unknown hash -> 404
+    const r4 = await fetch(`${base}/releases/${missHash}`)
+    assert.equal(r4.status, 404)
+
+    // 5. /site.json advertises release endpoint
+    const site = await (await fetch(`${base}/site.json`)).json()
+    assert.equal(site.endpoints.release, '/releases/{btih}')
+  } finally {
+    await app.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
